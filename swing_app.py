@@ -13,7 +13,7 @@ from ghost_dashboard import render_ghost_portfolio
 
 # 🟢 THE MODULAR IMPORTS (Updated to include V3)
 from ai_core import load_v3_brain, ask_v3_challenger
-from indicators import calculate_rsi, calculate_bollinger_width
+from indicators import calculate_rsi
 from database import init_google_sheet, fetch_sheet_data, save_portfolio_cloud, log_trade_journal, log_ai_veto, log_signal_cloud, load_signals_from_cloud, sync_ghost_labels_to_cloud
 from agent_interceptor import evaluate_and_log_shadow_trade, auto_grade_shadow_log, fetch_todays_shadow_log
 from vision_analyzer import evaluate_and_log_vision_trade
@@ -107,7 +107,7 @@ if 'last_run_date' not in st.session_state or st.session_state.last_run_date != 
 # --- 4. SIDEBAR & NOTIFICATIONS ---
 with st.sidebar:
     st.header("⚙️ Control Panel")
-    mode = st.radio("Strategy Mode:", ["🛡️ Swing (Sentinel)", "🎯 Scalp (Sniper)"])
+    st.caption("Active Strategy: **🛡️ Swing (Sentinel)**")
     st.divider()
     
     st.subheader("🤖 Auto-Bot")
@@ -297,23 +297,14 @@ with tab1:
                             
                             c_status, c_trigger = "⏳ WAIT", 0.0
                             
-                            # --- PHASE 1: TECHNICAL MATH ---
-                            if mode == "🛡️ Swing (Sentinel)":
-                                c_high_5d = c_closes.tail(6).iloc[:-1].max()
-                                c_sma200_base = c_closes.rolling(200).mean().iloc[-1] if len(c_closes) >= 200 else c_curr_price
-                                c_perf = c_closes.iloc[-1] / c_closes.iloc[-60]
-                                c_trigger = c_high_5d
-                                
-                                if c_curr_price > c_high_5d and c_curr_price > c_sma200_base and c_perf > nifty_perf:
-                                    c_status = "🎯 CONFIRMED" if is_safe_to_buy else "⛔ MKT WEAK"
-                            else:
-                                c_bb_w = calculate_bollinger_width(c_closes).iloc[-1]
-                                if c_bb_w < 0.10: c_status = "👀 WATCH (Squeeze)"
-                                elif (c_curr_vol > c_vol_sma20 * 1.5) and c_rsi > 55:
-                                    if is_safe_to_buy: 
-                                        c_status = "🚀 BREAKOUT"
-                                        c_trigger = c_curr_price
-                                    else: c_status = "⛔ MKT WEAK"
+                            # --- PHASE 1: TECHNICAL MATH (SWING ONLY) ---
+                            c_high_5d = c_closes.tail(6).iloc[:-1].max()
+                            c_sma200_base = c_closes.rolling(200).mean().iloc[-1] if len(c_closes) >= 200 else c_curr_price
+                            c_perf = c_closes.iloc[-1] / c_closes.iloc[-60]
+                            c_trigger = c_high_5d
+                            
+                            if c_curr_price > c_high_5d and c_curr_price > c_sma200_base and c_perf > nifty_perf:
+                                c_status = "🎯 CONFIRMED" if is_safe_to_buy else "⛔ MKT WEAK"
 
                             # --- PHASE 2: WAKING UP THE AI BRAIN ---
                             c_rvol = round(float(c_curr_vol / c_vol_sma20), 2) if c_vol_sma20 > 0 else 1.0
@@ -350,7 +341,7 @@ with tab1:
                             final_approval = v3_approved
                             
                             # --- UI UPDATES BASED ON AI ---
-                            if c_status in ["🎯 CONFIRMED", "🚀 BREAKOUT"]:
+                            if c_status == "🎯 CONFIRMED":
                                 if final_approval:
                                     bg_color, border_color = "#d4edda", "#28a745" 
                                 else:
@@ -398,29 +389,16 @@ with tab1:
                 symbol = ticker.replace(".NS", "")
                 raw_technical_trigger = False 
                 
-                if mode == "🛡️ Swing (Sentinel)":
-                    high_5d = series.tail(6).iloc[:-1].max()
-                    sma200 = series.rolling(200).mean().iloc[-1]
-                    if len(series) > 60: stock_perf = series.iloc[-1] / series.iloc[-60]
-                    else: stock_perf = 0
-                    trigger_price = high_5d
-                    
-                    if curr_price > high_5d and curr_price > sma200 and stock_perf > nifty_perf:
-                        raw_technical_trigger = True
-                        if is_safe_to_buy: status = "🎯 CONFIRMED"
-                        else: status = "⛔ MKT WEAK"
-                else: 
-                    bb_w = calculate_bollinger_width(series).iloc[-1]
-                    rsi = calculate_rsi(series).iloc[-1]
-                    vol_ma = vol_series.rolling(20).mean().iloc[-1]
-                    
-                    if bb_w < 0.10: status = "👀 WATCH (Squeeze)"
-                    elif (vol_series.iloc[-1] > vol_ma * 1.5) and rsi > 55:
-                        raw_technical_trigger = True
-                        if is_safe_to_buy: 
-                            status = "🚀 BREAKOUT"
-                            trigger_price = curr_price
-                        else: status = "⛔ MKT WEAK"
+                high_5d = series.tail(6).iloc[:-1].max()
+                sma200 = series.rolling(200).mean().iloc[-1]
+                if len(series) > 60: stock_perf = series.iloc[-1] / series.iloc[-60]
+                else: stock_perf = 0
+                trigger_price = high_5d
+                
+                if curr_price > high_5d and curr_price > sma200 and stock_perf > nifty_perf:
+                    raw_technical_trigger = True
+                    if is_safe_to_buy: status = "🎯 CONFIRMED"
+                    else: status = "⛔ MKT WEAK"
 
                 gap_pct = ((curr_price - trigger_price) / trigger_price) * 100 if trigger_price > 0 else 0
                 signal_time = "-"
@@ -535,7 +513,7 @@ with tab1:
                         except Exception as e: print(f"Vision error: {e}")
 
                 # 🟢 3. REAL PORTFOLIO TRADER & VETO LOGGER (Strictly locked until 1:30 PM IST)
-                if bot_active and is_execution_window and status in ["🎯 CONFIRMED", "🚀 BREAKOUT", "✅ STRONG BUY"]:
+                if bot_active and is_execution_window and status in ["🎯 CONFIRMED", "✅ STRONG BUY"]:
                     current_holdings = [x['Symbol'] for x in st.session_state.portfolio]
                     
                     if symbol not in current_holdings and symbol not in st.session_state.blacklist:
@@ -580,7 +558,7 @@ with tab1:
 
         if scan_results:
             df_scan = pd.DataFrame(scan_results)
-            sort_map = {"✅ STRONG BUY": 0, "🎯 CONFIRMED": 1, "🚀 BREAKOUT": 1, "⚠️ LOW VOL": 2, "⛔ MKT WEAK": 3, "👀 WATCH (Squeeze)": 4, "⏳ WAIT": 5}
+            sort_map = {"✅ STRONG BUY": 0, "🎯 CONFIRMED": 1, "⚠️ LOW VOL": 2, "⛔ MKT WEAK": 3, "⏳ WAIT": 4}
             df_scan['Sort'] = df_scan['Status'].map(sort_map)
             df_scan = df_scan.sort_values('Sort').drop('Sort', axis=1)
             
