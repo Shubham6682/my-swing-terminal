@@ -19,7 +19,7 @@ def run_automated_labeling():
     print(f"🤖 [AUTO-LABELER] Booting up at {now.strftime('%H:%M:%S')} IST...")
     
     # 1. Fetch Cloud Data
-    raw_veto_data = fetch_sheet_data("AI_Veto_Log")
+    raw_veto_data = fetch_sheet_data("Rule_Veto_Log")
     if not raw_veto_data:
         print("❌ Database connection failed or empty.")
         return
