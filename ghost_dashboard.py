@@ -21,7 +21,7 @@ def render_ghost_portfolio():
 
     # --- 1. LOAD THE VETO DATA ---
     with st.spinner("Loading Vetoes from Cloud..."):
-        raw_veto_data = fetch_sheet_data("AI_Veto_Log")
+        raw_veto_data = fetch_sheet_data("Rule_Veto_Log")
 
     if not raw_veto_data:
         st.info("Ghost Portfolio is empty. No vetoes logged yet.")
@@ -164,7 +164,7 @@ def render_ghost_portfolio():
                         "Ghost PnL (%)": round(simulated_pnl, 2),
                         "Peak Reached (%)": round(max_gain, 2),
                         "Status": status,
-                        "AI_Confidence": row.get('AI_Confidence', 0),
+                        "Freshness_Score": row.get('Freshness_Score', 0),
                         "Target_Label": truth_label
                     })
                 else:
@@ -177,7 +177,7 @@ def render_ghost_portfolio():
                         "Ghost PnL (%)": 0.0,
                         "Peak Reached (%)": 0.0,
                         "Status": "📡 Syncing Market Data...",
-                        "AI_Confidence": row.get('AI_Confidence', 0),
+                        "Freshness_Score": row.get('Freshness_Score', 0),
                         "Target_Label": "⏳ TBD"
                     })
 
