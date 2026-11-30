@@ -7,13 +7,15 @@ import datetime
 import pytz
 from oauth2client.service_account import ServiceAccountCredentials
 
-# 🟢 Global instantiation (Kept for boot logs, but functions will use dynamic time)
-ist = pytz.timezone('Asia/Kolkata')
-now = datetime.datetime.now(ist)
-today_str = now.strftime("%Y-%m-%d")
+PORTFOLIO_HEADERS = [
+    "Date", "EntryTime", "Symbol", "Ticker", "Qty", "BuyPrice", "StopPrice",
+    "Strategy", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist",
+    "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score",
+    "Momentum_Velocity", "AI_Confidence", "Max_Profit_%", "Max_Drawdown_%"
+]
 
-@st.cache_resource
-def init_google_sheet(ttl=3000):
+@st.cache_resource(ttl=3000)
+def init_google_sheet():
     try:
         scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
         
@@ -25,7 +27,6 @@ def init_google_sheet(ttl=3000):
             return client
         except Exception:
             # 2. Fallback for Bare Python Mode (VS Code Terminal / GitHub Actions)
-            # 🟢 THE FIX: Calculate the absolute, explicit path
             current_dir = os.path.dirname(os.path.abspath(__file__))
             secrets_path = os.path.join(current_dir, ".streamlit", "secrets.toml")
             
@@ -39,7 +40,6 @@ def init_google_sheet(ttl=3000):
                     client = gspread.authorize(creds)
                     return client
             
-            # If it still fails, print the EXACT path it was searching so you can debug
             print(f"🔴 Fallback failed: Searched for secrets at: {secrets_path}")
             return None
     except Exception as e:
@@ -65,20 +65,21 @@ def save_portfolio_cloud(data):
         if client:
             sheet = client.open("Swing_Trading_DB").worksheet("Portfolio")
             if len(data) > 0:
-                df = pd.DataFrame(data)
-                df = df.fillna("") 
-                write_data = [df.columns.values.tolist()] + df.values.tolist()
+                df = pd.DataFrame(data).reindex(columns=PORTFOLIO_HEADERS, fill_value="").fillna("")
+                write_data = [PORTFOLIO_HEADERS] + df.values.tolist()
             else:
-                # 🟢 THE FIX: Added "Max_Profit_%" and "Max_Drawdown_%" to the end of this list
-                write_data = [["Date", "EntryTime", "Symbol", "Ticker", "Qty", "BuyPrice", "StopPrice", "Strategy", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "AI_Confidence", "Max_Profit_%", "Max_Drawdown_%"]]
-            sheet.clear()
+                write_data = [PORTFOLIO_HEADERS]
+            # Write FIRST, then trim extra old rows so a network error never wipes the sheet
             sheet.update(write_data)
-    except Exception as e: print(f"Cloud Save Error: {e}")
+            existing_rows = len(sheet.get_all_values())
+            if existing_rows > len(write_data):
+                sheet.delete_rows(len(write_data) + 1, existing_rows)
+    except Exception as e:
+        print(f"Cloud Save Error: {e}")
 
 def log_trade_journal(trade):
     if not st.session_state.get('db_connected', False): return False
     
-    # 🟢 Safe converter functions that catch blank strings and missing data
     def safe_float(val):
         try:
             if val == "" or val is None: return 0.0
@@ -93,7 +94,6 @@ def log_trade_journal(trade):
         except (ValueError, TypeError):
             return 0
 
-    # 🟢 Added Max_Profit_% and Max_Drawdown_% to the very end of the row payload
     row = [
         trade.get("Date", ""), trade.get("EntryTime", ""), trade.get("Symbol", ""), trade.get("Ticker", ""),
         safe_int(trade.get("Qty", 0)), safe_float(trade.get("BuyPrice", 0.0)), safe_float(trade.get("ExitPrice", 0.0)),
@@ -111,28 +111,21 @@ def log_trade_journal(trade):
         if client:
             sheet = client.open("Swing_Trading_DB").worksheet("Journal")
             if not sheet.row_values(1):
-                # Added the two new columns to the header builder as well
                 headers = ["Date", "EntryTime", "Symbol", "Ticker", "Qty", "BuyPrice", "ExitPrice", "ExitDate", "ExitTime", "PnL", "Target_Label", "Strategy", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "AI_Confidence", "Max_Profit_%", "Max_Drawdown_%"]
                 sheet.append_row(headers)
             
-            # 🟢 THE MISSING PIECE: Actually pushing the row into Google Sheets!
             sheet.append_row(row, value_input_option='USER_ENTERED')
-            
             return True
     except Exception as e: 
         print(f"Journal Log Error: {e}")
         return False
         
 def log_ai_veto(trade):
-    
-    
-    # 1. Grab the live system clock
-    import datetime
-    import pytz
+    if not st.session_state.get('db_connected', False): return False
+
     local_ist = pytz.timezone('Asia/Kolkata')
     real_today = datetime.datetime.now(local_ist).strftime("%Y-%m-%d")
     
-    # 2. Package the row EXACTLY like your old code, keeping your float() wraps and "Outcome"
     row_data = [
         real_today,  
         trade.get("Time", ""), 
@@ -149,7 +142,7 @@ def log_ai_veto(trade):
         float(trade.get("Nifty_5D", 0.0)),
         float(trade.get("Trap_Score", 0.0)), 
         float(trade.get("Momentum_Velocity", 0.0)),
-        "⏳ TBD",  # 🟢 THE FIX: Now the labeler will instantly recognize new trades 
+        "⏳ TBD",
     ]
     
     try:
@@ -157,21 +150,16 @@ def log_ai_veto(trade):
         if client:
             sheet = client.open("Swing_Trading_DB").worksheet("AI_Veto_Log")
             
-            # 3. Fetch recent rows to check for duplicates
             all_values = sheet.get_all_values()
             recent_rows = all_values[-50:] if len(all_values) > 50 else all_values
             
             symbol = trade.get("Symbol", "")
             
-            # 4. THE CLOUD SHIELD: Scan the recent cloud rows
             for row in recent_rows:
                 if len(row) > 2 and row[0] == real_today and row[2] == symbol:
-                    # Duplicate found! Silently block the database write
                     return True 
             
-            # 5. If no duplicate is found, proceed with writing the data
             if not all_values:
-                # We are just swapping the final item in this list from "Outcome" to "Target_Label"
                 headers = ["Date", "Time", "Symbol", "Price", "AI_Confidence", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "Target_Label"]
                 sheet.append_row(headers)
             
@@ -184,8 +172,6 @@ def log_ai_veto(trade):
 def log_signal_cloud(symbol, signal_time, status, nifty_trend, vix, rvol, rsi, sma200_dist, sma20_dist, wick_reject, nifty_5d, price):
     if not st.session_state.get('db_connected', False): return False
     
-    import datetime
-    import pytz
     local_ist = pytz.timezone('Asia/Kolkata')
     real_today = datetime.datetime.now(local_ist).strftime("%Y-%m-%d")
 
@@ -210,9 +196,6 @@ def log_signal_cloud(symbol, signal_time, status, nifty_trend, vix, rvol, rsi, s
         print(f"Cloud Log Error: {e}")
     return False
 
-import datetime
-import pytz
-
 def load_signals_from_cloud():
     """Fetches ONLY today's signals to populate the session state memory."""
     try:
@@ -227,10 +210,7 @@ def load_signals_from_cloud():
         
         history = {}
         for row in data:
-            # Safely grab the date (handles different column naming formats)
             raw_date = str(row.get('Date', row.get('Date_Time', ''))).split(' ')[0]
-            
-            # ONLY memorize it if it was logged today
             if raw_date == today_str:
                 symbol = str(row.get('Symbol', row.get('Ticker', '')))
                 time_val = str(row.get('Time', row.get('Signal Time', row.get('EntryTime', '10:00'))))
@@ -241,26 +221,19 @@ def load_signals_from_cloud():
         print(f"Error loading signals: {e}")
         return {}
 
-# 🟢 NEW: V3 Pipeline Data Sync
 def sync_ghost_labels_to_cloud(df_vetoes):
-    """
-    Overwrites the AI_Veto_Log sheet with labeled forward-return data.
-    This creates the explicit Target Variables (1 or 0) required for the XGBoost V3 training.
-    """
-    if not st.session_state.get('db_connected', False): return False
+    """Safely updates AI_Veto_Log with finalized 3-5-3 outcome labels."""
     if df_vetoes.empty: return False
-    
     try:
         client = init_google_sheet()
         if client:
             sheet = client.open("Swing_Trading_DB").worksheet("AI_Veto_Log")
-            
-            # Replace NaN values with empty strings for Google Sheets compatibility
             df_clean = df_vetoes.fillna("")
-            
-            # Clear the old data and rewrite it with the new V3_Truth_Label column included
-            sheet.clear()
-            sheet.update([df_clean.columns.values.tolist()] + df_clean.values.tolist())
+            write_data = [df_clean.columns.values.tolist()] + df_clean.values.tolist()
+            sheet.update(write_data)
+            existing_rows = len(sheet.get_all_values())
+            if existing_rows > len(write_data):
+                sheet.delete_rows(len(write_data) + 1, existing_rows)
             return True
     except Exception as e:
         print(f"Ghost Sync Error: {e}")
