@@ -409,15 +409,19 @@ with tab1:
                 try: c_vix = round(float(closes['^INDIAVIX'].dropna().iloc[-1]), 2)
                 except: c_vix = 15.0
                 
-                # 🟢 NEW: Time-Normalized Intraday Volume (RVol) Fixes the Morning Bias
-                if is_market_active:
+                # 🟢 SAFE TIME-NORMALIZED RVOL (Prevents 9:15 AM 375x stale-bar explosions)
+                ticker_last_date = series.index[-1].tz_localize(None).strftime("%Y-%m-%d")
+                is_live_bar_today = (ticker_last_date == today_str)
+
+                if is_market_active and is_live_bar_today:
                     elapsed_mins = (now.hour * 60 + now.minute) - (9 * 60 + 15)
-                    day_fraction = max(1, min(elapsed_mins, 375)) / 375.0
+                    day_fraction = max(30, min(elapsed_mins, 375)) / 375.0
                 else:
-                    day_fraction = 1.0 # Uses full day volume if market is closed
-                    
+                    day_fraction = 1.0 # Uses full day volume if market is closed or bar hasn't rolled over
+
                 expected_vol = vol_sma20 * day_fraction
-                c_rvol = round(float(curr_vol / expected_vol), 2) if expected_vol > 0 else 1.0
+                raw_rvol = float(curr_vol / expected_vol) if expected_vol > 0 else 1.0
+                c_rvol = round(min(raw_rvol, 10.0), 2)
                 c_rsi = round(float(calculate_rsi(series).iloc[-1]), 2)
                 c_sma200 = series.rolling(200).mean().iloc[-1]
                 c_dist = round(float(((curr_price - c_sma200) / c_sma200) * 100), 2) if c_sma200 > 0 else 0.0
@@ -457,9 +461,17 @@ with tab1:
                 })
     
                 
-                # 🟢 TIME WINDOWS (UPGRADED WITH STRICT WEEKEND PROTECTION):
-                # 1. Shadow logs run all day (9:15 AM - 3:30 PM) as soon as Phase 1 triggers
-                is_market_hours = ((now.weekday() < 5) and (datetime.time(9, 15) <= now.time() < datetime.time(15, 30))) or st.session_state.get('special_session', False)
+                # 🟢 TIME WINDOWS (UPGRADED WITH LIVE-BAR SHIELD & 9:45 AM OPENING FILTER):
+                # 1. Shadow logs wait until today's live Nifty candle arrives and 9:45 AM on regular days
+                nifty_clean = closes['^NSEI'].dropna() if (not closes.empty and '^NSEI' in closes.columns) else pd.Series(dtype=float)
+                has_live_today_data = use_manual_nifty or (
+                    not nifty_clean.empty
+                    and nifty_clean.index[-1].tz_localize(None).strftime("%Y-%m-%d") == today_str
+                )
+                is_market_hours = has_live_today_data and (
+                    ((now.weekday() < 5) and (datetime.time(9, 45) <= now.time() < datetime.time(15, 30)))
+                    or st.session_state.get('special_session', False)
+                )
                 
                 # 2. Live Buying & AI_Veto_Log ONLY trigger from 1:30 PM onwards on confirmed setups
                 is_execution_window = ((now.weekday() < 5) and (datetime.time(13, 30) <= now.time() < datetime.time(15, 30))) or st.session_state.get('special_session', False)
@@ -485,11 +497,12 @@ with tab1:
                     final_approval = v3_approved
                     strategy_tag = "V3_Only" if v3_approved else "Vetoed"
 
-                # 🟢 2. DECOUPLED SHADOW LOGGING (Runs 9:15 AM - 3:30 PM, logs Phase 1 survivors once per day)
+                # 🟢 2. DECOUPLED SHADOW LOGGING (Runs 9:45 AM - 3:30 PM on live data, pre-locked against duplicates)
                 if is_market_hours and raw_technical_trigger:
                     
                     # Agentic Interceptor
                     if symbol not in st.session_state.shadow_logged_today:
+                        st.session_state.shadow_logged_today.append(symbol)
                         try:
                             evaluate_and_log_shadow_trade(
                                 ticker=symbol, entry_price=curr_price, traditional_score=v3_confidence, 
@@ -498,19 +511,26 @@ with tab1:
                                 wick_reject=c_wick_reject, nifty_5d=c_nifty_5d, trap_score=c_trap_score,
                                 momentum_velocity=c_mom_vel, sheet_id=st.secrets["gcp_service_account"]["sheet_id"] 
                             )
-                            st.session_state.shadow_logged_today.append(symbol)
                             time.sleep(2) 
-                        except Exception as e: print(f"Shadow error: {e}")
+                        except Exception as e:
+                            if symbol in st.session_state.shadow_logged_today:
+                                st.session_state.shadow_logged_today.remove(symbol)
+                            print(f"Shadow error: {e}")
 
                     # Vision AI Logger
                     if symbol not in st.session_state.vision_logged_today:
+                        st.session_state.vision_logged_today.append(symbol)
                         try:
                             ticker_df = pd.DataFrame({'Close': closes[ticker], 'High': highs[ticker]}).dropna().tail(125) 
                             if not ticker_df.empty:
                                 evaluate_and_log_vision_trade(symbol, ticker_df)
-                                st.session_state.vision_logged_today.append(symbol)
                                 time.sleep(1.5)
-                        except Exception as e: print(f"Vision error: {e}")
+                            else:
+                                st.session_state.vision_logged_today.remove(symbol)
+                        except Exception as e:
+                            if symbol in st.session_state.vision_logged_today:
+                                st.session_state.vision_logged_today.remove(symbol)
+                            print(f"Vision error: {e}")
 
                 # 🟢 3. REAL PORTFOLIO TRADER & VETO LOGGER (Strictly locked until 1:30 PM IST)
                 if bot_active and is_execution_window and status in ["🎯 CONFIRMED", "✅ STRONG BUY"]:
