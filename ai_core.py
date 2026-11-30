@@ -37,6 +37,4 @@ def evaluate_swing_rule(rule_config, stock_data, macro_data, threshold=0.60):
         st.error(f"🚨 Rule Engine Error: {e}")
         return False, 0.0
 
-# Backward-compatible aliases
-load_v3_brain = load_rule_engine
-ask_v3_challenger = evaluate_swing_rule
+
