@@ -11,7 +11,7 @@ PORTFOLIO_HEADERS = [
     "Date", "EntryTime", "Symbol", "Ticker", "Qty", "BuyPrice", "StopPrice",
     "Strategy", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist",
     "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score",
-    "Momentum_Velocity", "AI_Confidence", "Max_Profit_%", "Max_Drawdown_%"
+    "Momentum_Velocity", "Freshness_Score", "Max_Profit_%", "Max_Drawdown_%"
 ]
 
 @st.cache_resource(ttl=3000)
@@ -102,7 +102,7 @@ def log_trade_journal(trade):
         trade.get("Strategy", ""), safe_float(trade.get("VIX", 0.0)), safe_float(trade.get("Nifty_Trend", 0.0)),
         safe_float(trade.get("RVol", 0.0)), safe_float(trade.get("RSI", 0.0)), safe_float(trade.get("SMA200_Dist", 0.0)),
         safe_float(trade.get("SMA20_Dist", 0.0)), safe_float(trade.get("Wick_Reject", 0.0)), safe_float(trade.get("Nifty_5D", 0.0)),
-        safe_float(trade.get("Trap_Score", 0.0)), safe_float(trade.get("Momentum_Velocity", 0.0)), safe_float(trade.get("AI_Confidence", 0.0)),
+        safe_float(trade.get("Trap_Score", 0.0)), safe_float(trade.get("Momentum_Velocity", 0.0)), safe_float(trade.get("Freshness_Score", 0.0)),
         safe_float(trade.get("Max_Profit_%", 0.0)), safe_float(trade.get("Max_Drawdown_%", 0.0))
     ]
     
@@ -111,7 +111,7 @@ def log_trade_journal(trade):
         if client:
             sheet = client.open("Swing_Trading_DB").worksheet("Journal")
             if not sheet.row_values(1):
-                headers = ["Date", "EntryTime", "Symbol", "Ticker", "Qty", "BuyPrice", "ExitPrice", "ExitDate", "ExitTime", "PnL", "Target_Label", "Strategy", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "AI_Confidence", "Max_Profit_%", "Max_Drawdown_%"]
+                headers = ["Date", "EntryTime", "Symbol", "Ticker", "Qty", "BuyPrice", "ExitPrice", "ExitDate", "ExitTime", "PnL", "Target_Label", "Strategy", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "Freshness_Score", "Max_Profit_%", "Max_Drawdown_%"]
                 sheet.append_row(headers)
             
             sheet.append_row(row, value_input_option='USER_ENTERED')
@@ -120,7 +120,7 @@ def log_trade_journal(trade):
         print(f"Journal Log Error: {e}")
         return False
         
-def log_ai_veto(trade):
+def log_rule_veto(trade):
     if not st.session_state.get('db_connected', False): return False
 
     local_ist = pytz.timezone('Asia/Kolkata')
@@ -131,7 +131,7 @@ def log_ai_veto(trade):
         trade.get("Time", ""), 
         trade.get("Symbol", ""),
         float(trade.get("Price", 0.0)), 
-        float(trade.get("AI_Confidence", 0.0)),
+        float(trade.get("Freshness_Score", 0.0)),
         float(trade.get("VIX", 0.0)), 
         float(trade.get("Nifty_Trend", 0.0)),
         float(trade.get("RVol", 0.0)), 
@@ -148,7 +148,7 @@ def log_ai_veto(trade):
     try:
         client = init_google_sheet()
         if client:
-            sheet = client.open("Swing_Trading_DB").worksheet("AI_Veto_Log")
+            sheet = client.open("Swing_Trading_DB").worksheet("Rule_Veto_Log")
             
             all_values = sheet.get_all_values()
             recent_rows = all_values[-50:] if len(all_values) > 50 else all_values
@@ -160,7 +160,7 @@ def log_ai_veto(trade):
                     return True 
             
             if not all_values:
-                headers = ["Date", "Time", "Symbol", "Price", "AI_Confidence", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "Target_Label"]
+                headers = ["Date", "Time", "Symbol", "Price", "Freshness_Score", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "Target_Label"]
                 sheet.append_row(headers)
             
             sheet.append_row(row_data)
@@ -222,12 +222,12 @@ def load_signals_from_cloud():
         return {}
 
 def sync_ghost_labels_to_cloud(df_vetoes):
-    """Safely updates AI_Veto_Log with finalized 3-5-3 outcome labels."""
+    """Safely updates Rule_Veto_Log with finalized 3-5-3 outcome labels."""
     if df_vetoes.empty: return False
     try:
         client = init_google_sheet()
         if client:
-            sheet = client.open("Swing_Trading_DB").worksheet("AI_Veto_Log")
+            sheet = client.open("Swing_Trading_DB").worksheet("Rule_Veto_Log")
             df_clean = df_vetoes.fillna("")
             write_data = [df_clean.columns.values.tolist()] + df_clean.values.tolist()
             sheet.update(write_data)
