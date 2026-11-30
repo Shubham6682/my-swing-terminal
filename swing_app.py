@@ -784,13 +784,19 @@ with tab3:
                 df_shadow = df_shadow[~df_shadow['T8_Final_Outcome'].astype(str).str.contains("TBD")]
                 
                 if not df_shadow.empty:
-                    # Clean data and outcomes
-                    df_shadow['Outcome_Num'] = pd.to_numeric(df_shadow['T8_Final_Outcome'], errors='coerce')
+                    # Clean data and outcomes (supports both '1'/'0' and '1 (Winner)'/'0 (Loser)')
+                    df_shadow['Outcome_Num'] = pd.to_numeric(
+                        df_shadow['T8_Final_Outcome'].astype(str).str.strip().str.extract(r'^([01])')[0],
+                        errors='coerce'
+                    )
                     df_shadow = df_shadow.dropna(subset=['Outcome_Num'])
                     
-                    # Ensure Confidence is a series
+                    # Ensure Confidence is a clean numeric series
                     conf_col = df_shadow.get('Traditional_Conf_%', df_shadow.get('Traditional_Score', df_shadow.get('AI_Confidence', pd.Series(0, index=df_shadow.index))))
-                    df_shadow['AI_Confidence'] = pd.to_numeric(conf_col, errors='coerce').fillna(0)
+                    df_shadow['AI_Confidence'] = pd.to_numeric(
+                        conf_col.astype(str).str.replace('%', '', regex=False).str.strip(),
+                        errors='coerce'
+                    ).fillna(0)
                     ticker_col = 'Ticker' if 'Ticker' in df_shadow.columns else 'Symbol'
                     df_shadow['Clean_Symbol'] = df_shadow[ticker_col].astype(str).str.replace('.NS', '', regex=False)
 
@@ -1002,7 +1008,10 @@ with tab3:
                     # Shadow Expectancy Math (using fixed 5% and 3%)
                     if 'T8_Final_Outcome' in eval_df.columns:
                         eval_df = eval_df[~eval_df['T8_Final_Outcome'].astype(str).str.contains("TBD")]
-                        eval_df['Outcome_Num'] = pd.to_numeric(eval_df['T8_Final_Outcome'], errors='coerce')
+                        eval_df['Outcome_Num'] = pd.to_numeric(
+                            eval_df['T8_Final_Outcome'].astype(str).str.strip().str.extract(r'^([01])')[0],
+                            errors='coerce'
+                        )
                         eval_df = eval_df.dropna(subset=['Outcome_Num'])
                         
                         wins = eval_df[eval_df['Outcome_Num'] == 1]
@@ -1051,10 +1060,16 @@ with tab3:
         if not df_s_score.empty and 'T8_Final_Outcome' in df_s_score.columns:
             # Re-clean for the chart
             df_s_score = df_s_score[~df_s_score['T8_Final_Outcome'].astype(str).str.contains("TBD")]
-            df_s_score['Outcome_Num'] = pd.to_numeric(df_s_score['T8_Final_Outcome'], errors='coerce')
+            df_s_score['Outcome_Num'] = pd.to_numeric(
+                df_s_score['T8_Final_Outcome'].astype(str).str.strip().str.extract(r'^([01])')[0],
+                errors='coerce'
+            )
             df_s_score = df_s_score.dropna(subset=['Outcome_Num'])
             conf_col = df_s_score.get('Traditional_Conf_%', df_s_score.get('Traditional_Score', df_s_score.get('AI_Confidence', pd.Series(0, index=df_s_score.index))))
-            df_s_score['AI_Confidence'] = pd.to_numeric(conf_col, errors='coerce').fillna(0)
+            df_s_score['AI_Confidence'] = pd.to_numeric(
+                conf_col.astype(str).str.replace('%', '', regex=False).str.strip(),
+                errors='coerce'
+            ).fillna(0)
 
             bins = [0, 50, 55, 60, 65, 70, 100]
             labels = ['Veto Zone (<50%)', '50-55%', '55-60%', '60-65%', '65-70%', 'High Conviction (70%+)']
