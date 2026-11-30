@@ -11,14 +11,12 @@ from streamlit_autorefresh import st_autorefresh
 from analysis import run_advanced_audit
 from ghost_dashboard import render_ghost_portfolio  
 
-# 🟢 THE MODULAR IMPORTS (Updated to include V3)
-from ai_core import load_v3_brain, ask_v3_challenger
+# 🟢 THE MODULAR IMPORTS (Permanent Rule-Based Quant Engine)
+from ai_core import load_rule_engine, evaluate_swing_rule
 from indicators import calculate_rsi
-from database import init_google_sheet, fetch_sheet_data, save_portfolio_cloud, log_trade_journal, log_ai_veto, log_signal_cloud, load_signals_from_cloud, sync_ghost_labels_to_cloud
+from database import init_google_sheet, fetch_sheet_data, save_portfolio_cloud, log_trade_journal, log_ai_veto, log_signal_cloud, load_signals_from_cloud
 from agent_interceptor import evaluate_and_log_shadow_trade, auto_grade_shadow_log, fetch_todays_shadow_log
-from vision_analyzer import evaluate_and_log_vision_trade
 from auto_ghost_labeler import run_automated_labeling
-from backfill_metrics import run_historical_backfill
 
 # --- 1. SYSTEM CONFIGURATION (MUST BE FIRST) ---
 st.set_page_config(page_title="Elite Quant Terminal", layout="wide")
@@ -30,8 +28,8 @@ ist = pytz.timezone('Asia/Kolkata')
 now = datetime.datetime.now(ist)
 today_str = now.strftime("%Y-%m-%d")
 
-# 🟢 LOAD V3 BRAIN INTO MEMORY
-v3_model = load_v3_brain()
+# 🟢 LOAD PERMANENT QUANT RULE ENGINE INTO MEMORY
+rule_engine = load_rule_engine()
 
 market_open = datetime.time(9, 15)
 market_close = datetime.time(15, 30)
@@ -45,7 +43,7 @@ else:
 # 🟢 AUTO-CONNECT: Initializes DB connection immediately on app startup
 if 'db_connected' not in st.session_state:
     try:
-        st.session_state.db_connected = init_google_sheet()
+        st.session_state.db_connected = bool(init_google_sheet())
     except Exception:
         st.session_state.db_connected = False
 
@@ -54,9 +52,8 @@ if 'portfolio' not in st.session_state: st.session_state.portfolio = fetch_sheet
 if 'journal' not in st.session_state: st.session_state.journal = fetch_sheet_data("Journal")
 if 'blacklist' not in st.session_state: st.session_state.blacklist = []
 if 'notifications' not in st.session_state: st.session_state.notifications = []
-if 'vetoed_today' not in st.session_state: st.session_state.vetoed_today = [] # 🟢 VULNERABILITY 2: Memory Bank added
+if 'vetoed_today' not in st.session_state: st.session_state.vetoed_today = []
 if 'shadow_logged_today' not in st.session_state: st.session_state.shadow_logged_today = []
-if 'vision_logged_today' not in st.session_state: st.session_state.vision_logged_today = [] # 🟢 NEW VISION MEMORY
 
 # Reset everything if it is a new day
 if 'last_run_date' not in st.session_state or st.session_state.last_run_date != today_str:
@@ -77,9 +74,6 @@ if 'last_run_date' not in st.session_state or st.session_state.last_run_date != 
             # 1. Fetch memory of what was already logged today (Agentic Log)
             st.session_state.shadow_logged_today = fetch_todays_shadow_log(sheet_id)
             
-            # 🟢 FIX 2: Clone the Agentic cloud memory to the Vision AI so it survives page reloads!
-            st.session_state.vision_logged_today = list(st.session_state.shadow_logged_today)
-            
             # 2. Seed today's AI Vetoes so page reloads after 1:30 PM don't re-trigger veto toasts
             veto_rows = fetch_sheet_data("AI_Veto_Log")
             st.session_state.vetoed_today = [
@@ -96,12 +90,11 @@ if 'last_run_date' not in st.session_state or st.session_state.last_run_date != 
                     print(f"[BACKGROUND THREAD ERROR]: {e}")
 
             grader_thread = threading.Thread(target=run_background_graders)
-            add_script_run_ctx(grader_thread) # Securely passes Streamlit's UI context to the thread
+            add_script_run_ctx(grader_thread)
             grader_thread.start()
             
         except Exception as e:
             st.session_state.shadow_logged_today = []
-            st.session_state.vision_logged_today = []
             st.session_state.vetoed_today = []
 
 # --- 4. SIDEBAR & NOTIFICATIONS ---
@@ -119,6 +112,7 @@ with st.sidebar:
         bot_active, auto_sell = False, False
         
     risk_per_trade = st.slider("Swing Risk (%)", 1.0, 8.0, 3.0)
+    max_open_positions = st.slider("Max Open Positions", 1, 15, 5, help="Caps total concurrent trades (₹10,000 each)")
     
     st.divider()
     st.subheader("🔔 Notification Log")
@@ -152,15 +146,6 @@ with st.sidebar:
             else: 
                 st.session_state.db_connected = False
                 st.error("❌ Failed")
-        
-        st.divider()
-        if st.button("⏳ Run Legacy Backfill"):
-            with st.spinner("Simulating historical 8-day windows..."):
-                try:
-                    run_historical_backfill()
-                    st.success("✅ Database backfill complete! Legacy trades are now fully standardized.")
-                except Exception as e:
-                    st.error(f"❌ Backfill failed: {e}")
 
     st.divider()
     st.subheader("🛠️ Emergency API Override")
@@ -176,7 +161,6 @@ TICKERS = [f"{t}.NS" for t in NIFTY_50]
 @st.cache_data(ttl=60)
 def get_market_data():
     try:
-        # 🟢 FIX 1: Extracted 'Open' prices to fix the Wick Math vulnerabilities globally
         if now.time() < datetime.time(9, 0): return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
         data = yf.download(TICKERS + ["^NSEI", "^INDIAVIX"], period="1y", threads=False, progress=False)
         return data['Close'], data['Volume'], data['High'], data['Open']
@@ -189,6 +173,12 @@ intraday_pct = 0.0
 is_safe_to_buy = False
 market_status_msg = "⚪ MARKET DATA LOADING..."
 
+nifty_clean = closes['^NSEI'].dropna() if (not closes.empty and '^NSEI' in closes.columns) else pd.Series(dtype=float)
+has_live_today_data = use_manual_nifty or (
+    not nifty_clean.empty
+    and nifty_clean.index[-1].tz_localize(None).strftime("%Y-%m-%d") == today_str
+)
+
 if use_manual_nifty:
     intraday_pct = float(manual_intraday)
     nifty_5d_trend = float(manual_5d)
@@ -198,23 +188,22 @@ if use_manual_nifty:
     if is_bleeding: market_status_msg = f"🔴 MANUAL OVERRIDE: Nifty Bleeding ({intraday_pct:.2f}%) - Buying Halted"
     else: market_status_msg = f"⚠️ MANUAL OVERRIDE ACTIVE: Intraday {intraday_pct}%, 5-Day {nifty_5d_trend}%"
 
-elif not closes.empty and '^NSEI' in closes.columns:
-    nifty_closes = closes['^NSEI'].dropna()
-    if len(nifty_closes) > 20:
-        last_data_date = nifty_closes.index[-1].tz_localize(None).strftime("%Y-%m-%d")
+elif not nifty_clean.empty:
+    if len(nifty_clean) > 20:
+        last_data_date = nifty_clean.index[-1].tz_localize(None).strftime("%Y-%m-%d")
         if last_data_date != today_str:
             if now.weekday() >= 5 and not st.session_state.get('special_session', False): 
-                market_status_msg = "🏖️ Chill! It's the weekend. The AI is sleeping, go enjoy your day off."
+                market_status_msg = "🏖️ Chill! It's the weekend. The engine is sleeping, go enjoy your day off."
                 is_safe_to_buy = False
             else:
                 market_status_msg = f"⚠️ API LAG: yfinance stuck on {last_data_date}. Waiting for live sync..."
                 is_safe_to_buy = False 
         else:
-            nifty_sma20 = nifty_closes.rolling(20).mean().iloc[-1]
-            nifty_curr = nifty_closes.iloc[-1]
-            nifty_prev = nifty_closes.iloc[-2]
-            if len(nifty_closes) > 5:
-                nifty_5d_prev = nifty_closes.iloc[-6]
+            nifty_sma20 = nifty_clean.rolling(20).mean().iloc[-1]
+            nifty_curr = nifty_clean.iloc[-1]
+            nifty_prev = nifty_clean.iloc[-2]
+            if len(nifty_clean) > 5:
+                nifty_5d_prev = nifty_clean.iloc[-6]
                 nifty_5d_trend = ((nifty_curr - nifty_5d_prev) / nifty_5d_prev) * 100
             intraday_pct = ((nifty_curr - nifty_prev) / nifty_prev) * 100
             is_macro_bullish = nifty_curr > nifty_sma20
@@ -236,7 +225,7 @@ with c1:
     elif "BULLISH" in market_status_msg: st.success(market_status_msg)
     elif "BEARISH" in market_status_msg: st.warning(market_status_msg)
     elif "PRE-MARKET" in market_status_msg: st.info(market_status_msg)
-    elif "Chill" in market_status_msg: st.success(market_status_msg) # 🟢 Renders the weekend message in green!
+    elif "Chill" in market_status_msg: st.success(market_status_msg)
     else: st.warning(market_status_msg)
 
 with c2:
@@ -265,13 +254,10 @@ with tab1:
     try:
         scan_results = []
         new_trades_added = False
-        # 🟢 FIX 3: Failsafe set to 999.0 so bleeding stocks do not accidentally pass the Relative Strength check during an API error
         nifty_perf = 999.0 
         
-        if not closes.empty and '^NSEI' in closes.columns:
-             nifty_closes = closes['^NSEI'].dropna()
-             if not nifty_closes.empty and len(nifty_closes) > 60:
-                nifty_perf = nifty_closes.iloc[-1] / nifty_closes.iloc[-60]
+        if not nifty_clean.empty and len(nifty_clean) > 60:
+            nifty_perf = nifty_clean.iloc[-1] / nifty_clean.iloc[-60]
                  
         st.markdown("### 🔍 Custom Watchlist Analyzer")
         c_input = st.text_input("Type any NSE Ticker to test the math (e.g., SBIN, RVNL, SUZLON):", "").strip().upper()
@@ -282,7 +268,6 @@ with tab1:
             with st.spinner(f"Running quant engine on {custom_sym}..."):
                 try:
                     c_data = yf.download(custom_ticker, period="1y", progress=False, threads=False)
-                    # 🟢 FIX 1: Ensuring Open is pulled for Custom Ticker
                     if not c_data.empty and 'Close' in c_data.columns and 'Volume' in c_data.columns and 'Open' in c_data.columns:
                         c_closes = c_data['Close'].squeeze().dropna()
                         c_vols = c_data['Volume'].squeeze().dropna()
@@ -290,7 +275,7 @@ with tab1:
                         
                         if len(c_closes) > 60:
                             c_curr_price = float(c_closes.iloc[-1])
-                            c_curr_open = float(c_opens.iloc[-1]) # 🟢 Extracted
+                            c_curr_open = float(c_opens.iloc[-1])
                             c_curr_vol = float(c_vols.iloc[-1])
                             c_vol_sma20 = float(c_vols.rolling(20).mean().iloc[-1])
                             c_rsi = float(calculate_rsi(c_closes).iloc[-1])
@@ -306,7 +291,7 @@ with tab1:
                             if c_curr_price > c_high_5d and c_curr_price > c_sma200_base and c_perf > nifty_perf:
                                 c_status = "🎯 CONFIRMED" if is_safe_to_buy else "⛔ MKT WEAK"
 
-                            # --- PHASE 2: WAKING UP THE AI BRAIN ---
+                            # --- PHASE 2: QUANT RULE EVALUATION ---
                             c_rvol = round(float(c_curr_vol / c_vol_sma20), 2) if c_vol_sma20 > 0 else 1.0
                             c_sma200_val = c_closes.rolling(200).mean().iloc[-1] if len(c_closes) >= 200 else c_curr_price
                             c_dist = round(float(((c_curr_price - c_sma200_val) / c_sma200_val) * 100), 2) if c_sma200_val > 0 else 0.0
@@ -316,7 +301,6 @@ with tab1:
                             c_highs = c_data['High'].squeeze().dropna()
                             c_daily_high = float(c_highs.iloc[-1])
                             
-                            # 🟢 FIX 1: True Wick Rejection Math
                             c_candle_top = max(c_curr_price, c_curr_open)
                             c_wick_reject = round(float(((c_daily_high - c_candle_top) / c_daily_high) * 100), 2) if c_daily_high > 0 else 0.0
                             
@@ -324,7 +308,7 @@ with tab1:
                             c_mom_vel = round(c_rsi * c_rvol, 2)
                             
                             n_trend = round(float(intraday_pct), 2)
-                            c_nifty_5d = round(float(nifty_5d_trend), 2) # 🟢 Added for V3
+                            c_nifty_5d = round(float(nifty_5d_trend), 2)
                             try: c_vix = round(float(closes['^INDIAVIX'].dropna().iloc[-1]), 2)
                             except: c_vix = 15.0
                             
@@ -333,14 +317,13 @@ with tab1:
                                 'SMA20_Dist': c_sma20_dist, 'Wick_Reject': c_wick_reject,
                                 'Trap_Score': c_trap_score, 'Momentum_Velocity': c_mom_vel
                             }
-                            # 🟢 Added Nifty_5D to macro payload
                             macro_data_for_ai = {'VIX': c_vix, 'Nifty_Trend': n_trend, 'Nifty_5D': c_nifty_5d}
                             
-                            # Get the AI Verdict from V3 Brain
-                            v3_approved, v3_confidence = ask_v3_challenger(v3_model, stock_data_for_ai, macro_data_for_ai)
-                            final_approval = v3_approved
+                            # Get the Mechanical Rule Verdict (RSI <= 65)
+                            rule_approved, freshness_score = evaluate_swing_rule(rule_engine, stock_data_for_ai, macro_data_for_ai)
+                            final_approval = rule_approved
+                            verdict_text = "✅ APPROVED (RSI <= 65)" if rule_approved else "🛑 VETOED (Overbought RSI > 65)"
                             
-                            # --- UI UPDATES BASED ON AI ---
                             if c_status == "🎯 CONFIRMED":
                                 if final_approval:
                                     bg_color, border_color = "#d4edda", "#28a745" 
@@ -355,9 +338,9 @@ with tab1:
                             <div style='border: 2px solid {border_color}; border-radius: 8px; padding: 15px; background-color: {bg_color}; color: #333;'>
                                 <h4 style='margin-top:0px; color: #111;'>{custom_sym} System Diagnostics</h4>
                                 <b>Phase 1 Technical:</b> {c_status} &nbsp;|&nbsp; <b>LTP:</b> ₹{c_curr_price:.2f} &nbsp;|&nbsp; <b>Target:</b> ₹{c_trigger:.2f}<br>
-                                <b>V3 AI Brain:</b> {v3_confidence:.2f}%<br>
+                                <b>Quant Gatekeeper:</b> {verdict_text} &nbsp;|&nbsp; <b>Freshness Score:</b> {freshness_score:.1f}%<br>
                                 <hr style='margin: 8px 0; border-top: 1px solid #ccc;'>
-                                <small><b>RSI:</b> {c_rsi:.1f} &nbsp;|&nbsp; <b>Vol Surge:</b> {vol_surge:.0f}% &nbsp;|&nbsp; <b>Trap:</b> {c_trap_score} &nbsp;|&nbsp; <b>Reject:</b> {c_wick_reject}%</small>
+                                <small><b>RSI:</b> {c_rsi:.1f} &nbsp;|&nbsp; <b>SMA200 Dist:</b> {c_dist:+.1f}% &nbsp;|&nbsp; <b>Vol Surge:</b> {vol_surge:.0f}% &nbsp;|&nbsp; <b>Reject:</b> {c_wick_reject}%</small>
                             </div>
                             """, unsafe_allow_html=True)
                         else: st.warning(f"Not enough historical data to calculate metrics on {custom_sym}.")
@@ -368,12 +351,22 @@ with tab1:
 
         active_symbols_now = []
 
+        # 🟢 TIME WINDOWS (Calculated once per scan with Live-Bar Shield)
+        is_market_hours = has_live_today_data and (
+            ((now.weekday() < 5) and (datetime.time(9, 45) <= now.time() < datetime.time(15, 30)))
+            or st.session_state.get('special_session', False)
+        )
+        is_execution_window = has_live_today_data and (
+            ((now.weekday() < 5) and (datetime.time(13, 30) <= now.time() < datetime.time(15, 30)))
+            or st.session_state.get('special_session', False)
+        )
+
         for ticker in TICKERS:
             try:
                 if ticker not in closes.columns: continue
                 series = closes[ticker].dropna()
                 vol_series = volumes[ticker].dropna()
-                o_series = opens[ticker].dropna() # 🟢 FIX 1: Open Prices for Scanner
+                o_series = opens[ticker].dropna()
                 
                 if series.empty: continue
                 
@@ -417,7 +410,7 @@ with tab1:
                     elapsed_mins = (now.hour * 60 + now.minute) - (9 * 60 + 15)
                     day_fraction = max(30, min(elapsed_mins, 375)) / 375.0
                 else:
-                    day_fraction = 1.0 # Uses full day volume if market is closed or bar hasn't rolled over
+                    day_fraction = 1.0
 
                 expected_vol = vol_sma20 * day_fraction
                 raw_rvol = float(curr_vol / expected_vol) if expected_vol > 0 else 1.0
@@ -429,13 +422,12 @@ with tab1:
                 c_sma20_dist = round(float(((curr_price - c_sma20) / c_sma20) * 100), 2) if c_sma20 > 0 else 0.0
                 daily_high = highs[ticker].dropna().iloc[-1] if not highs[ticker].dropna().empty else curr_price
                 
-                # 🟢 FIX 1: True Wick Rejection Math
                 candle_top = max(curr_price, curr_open)
                 c_wick_reject = round(float(((daily_high - candle_top) / daily_high) * 100), 2) if daily_high > 0 else 0.0
 
                 if raw_technical_trigger:
                     active_symbols_now.append(symbol)
-                    if is_market_active:
+                    if is_market_hours:
                         if symbol not in st.session_state.signal_history:
                             current_time_str = now.strftime("%H:%M")
                             st.session_state.signal_history[symbol] = current_time_str
@@ -459,24 +451,8 @@ with tab1:
                     "Vol vs Avg": f"{(curr_vol/vol_sma20)*100:.0f}%" if vol_sma20 > 0 else "0%",
                     "Gap %": f"{gap_pct:.1f}%"
                 })
-    
-                
-                # 🟢 TIME WINDOWS (UPGRADED WITH LIVE-BAR SHIELD & 9:45 AM OPENING FILTER):
-                # 1. Shadow logs wait until today's live Nifty candle arrives and 9:45 AM on regular days
-                nifty_clean = closes['^NSEI'].dropna() if (not closes.empty and '^NSEI' in closes.columns) else pd.Series(dtype=float)
-                has_live_today_data = use_manual_nifty or (
-                    not nifty_clean.empty
-                    and nifty_clean.index[-1].tz_localize(None).strftime("%Y-%m-%d") == today_str
-                )
-                is_market_hours = has_live_today_data and (
-                    ((now.weekday() < 5) and (datetime.time(9, 45) <= now.time() < datetime.time(15, 30)))
-                    or st.session_state.get('special_session', False)
-                )
-                
-                # 2. Live Buying & AI_Veto_Log ONLY trigger from 1:30 PM onwards on confirmed setups
-                is_execution_window = ((now.weekday() < 5) and (datetime.time(13, 30) <= now.time() < datetime.time(15, 30))) or st.session_state.get('special_session', False)
 
-                # 🟢 1. GLOBAL AI EVALUATION (Re-evaluates live metrics on every scan)
+                # 🟢 1. QUANT RULE GATEKEEPER (Permanent RSI <= 65 Rule)
                 final_approval = False
                 strategy_tag = "Legacy"
                 v3_confidence = 0.0
@@ -492,15 +468,13 @@ with tab1:
                     }
                     macro_data_for_ai = {'VIX': c_vix, 'Nifty_Trend': n_trend, 'Nifty_5D': c_nifty_5d}
 
-                    v3_approved, v3_confidence = ask_v3_challenger(v3_model, stock_data_for_ai, macro_data_for_ai)
+                    rule_approved, v3_confidence = evaluate_swing_rule(rule_engine, stock_data_for_ai, macro_data_for_ai)
 
-                    final_approval = v3_approved
-                    strategy_tag = "V3_Only" if v3_approved else "Vetoed"
+                    final_approval = rule_approved
+                    strategy_tag = "Quant_RSI65" if rule_approved else "Vetoed"
 
                 # 🟢 2. DECOUPLED SHADOW LOGGING (Runs 9:45 AM - 3:30 PM on live data, pre-locked against duplicates)
                 if is_market_hours and raw_technical_trigger:
-                    
-                    # Agentic Interceptor
                     if symbol not in st.session_state.shadow_logged_today:
                         st.session_state.shadow_logged_today.append(symbol)
                         try:
@@ -517,27 +491,15 @@ with tab1:
                                 st.session_state.shadow_logged_today.remove(symbol)
                             print(f"Shadow error: {e}")
 
-                    # Vision AI Logger
-                    if symbol not in st.session_state.vision_logged_today:
-                        st.session_state.vision_logged_today.append(symbol)
-                        try:
-                            ticker_df = pd.DataFrame({'Close': closes[ticker], 'High': highs[ticker]}).dropna().tail(125) 
-                            if not ticker_df.empty:
-                                evaluate_and_log_vision_trade(symbol, ticker_df)
-                                time.sleep(1.5)
-                            else:
-                                st.session_state.vision_logged_today.remove(symbol)
-                        except Exception as e:
-                            if symbol in st.session_state.vision_logged_today:
-                                st.session_state.vision_logged_today.remove(symbol)
-                            print(f"Vision error: {e}")
-
                 # 🟢 3. REAL PORTFOLIO TRADER & VETO LOGGER (Strictly locked until 1:30 PM IST)
                 if bot_active and is_execution_window and status in ["🎯 CONFIRMED", "✅ STRONG BUY"]:
                     current_holdings = [x['Symbol'] for x in st.session_state.portfolio]
                     
                     if symbol not in current_holdings and symbol not in st.session_state.blacklist:
                         if final_approval:
+                            if len(st.session_state.portfolio) >= max_open_positions:
+                                continue
+
                             capital_per_trade = 10000 
                             calculated_qty = 1 if curr_price > capital_per_trade else int(capital_per_trade / curr_price)
 
@@ -562,7 +524,7 @@ with tab1:
                             st.toast(f"🤖 Bot Bought: {calculated_qty} shares of {symbol}")
                         else:
                             if symbol not in st.session_state.vetoed_today:
-                                st.session_state.notifications.append(f"🛑 {now.strftime('%H:%M')} - AI VETOED: {symbol}")
+                                st.session_state.notifications.append(f"🛑 {now.strftime('%H:%M')} - RULE VETOED: {symbol}")
                                 vetoed_setup = {
                                     "Date": now.strftime("%Y-%m-%d"), "Time": now.strftime("%H:%M:%S"),
                                     "Symbol": symbol, "Price": curr_price, "AI_Confidence": v3_confidence,
@@ -601,13 +563,13 @@ with tab2:
     if st.session_state.portfolio:
         tickers = [f"{str(p['Ticker']).replace(' ', '').replace('.NS', '')}.NS" for p in st.session_state.portfolio]
         try:
-            # Replaced the rate-limited 1-minute interval fetch with a robust 1-day LTP fetch
             live_data = yf.download(tickers, period="1d", threads=False, progress=False)['Close']
         except: 
             live_data = pd.DataFrame()
         
         total_val, total_inv = 0, 0
         portfolio_changed = False
+        trade_closed = False
         remaining_stocks = []
         today_pnl = 0.0
         today_count = 0
@@ -636,7 +598,7 @@ with tab2:
             pnl = cur_val - inv_val
             pnl_pct = (pnl / inv_val) * 100
 
-            # 🟢 1. START MFE/MAE INJECTION (FIXED INFINITE RE-RUN BUG)
+            # 🟢 MFE/MAE TRACKING
             current_pnl_pct = round(pnl_pct, 2)
             max_pnl = float(trade.get('Max_Profit_%', 0.0))
             max_dd = float(trade.get('Max_Drawdown_%', 0.0))
@@ -648,7 +610,6 @@ with tab2:
             if current_pnl_pct < max_dd:
                 trade['Max_Drawdown_%'] = current_pnl_pct
                 portfolio_changed = True
-            # 🟢 END MFE/MAE INJECTION
             
             total_val += cur_val
             total_inv += inv_val
@@ -679,7 +640,7 @@ with tab2:
             
             action_taken = False
             
-            # 🟢 NEW: 8-Day Live Time Decay Check (Calculated before the if-statement)
+            # 🟢 8-Day Live Time Decay Check
             try:
                 buy_date = datetime.datetime.strptime(str(trade.get('Date', today_str)), "%Y-%m-%d").date()
                 days_held = (now.date() - buy_date).days
@@ -695,11 +656,12 @@ with tab2:
             if is_already_sold:
                 portfolio_changed = True
                 action_taken = True
+                trade_closed = True
                 if trade['Symbol'] not in st.session_state.blacklist:
                     st.session_state.blacklist.append(trade['Symbol'])
             
-            # 🟢 AUTO-SELL BLOCK: Protected by Market Hours + Time Decay Enforced
-            elif auto_sell and is_market_active and not api_glitch and (price <= new_sl or time_exit_triggered):
+            # 🟢 AUTO-SELL BLOCK: Protected by Market Hours + Live Today's Data + Time Decay
+            elif auto_sell and is_market_active and has_live_today_data and not api_glitch and (price <= new_sl or time_exit_triggered):
                 exit_reason = "Time Decay" if time_exit_triggered and price > new_sl else "Stop/Trail Hit"
                 
                 closed_trade = trade.copy()
@@ -716,6 +678,7 @@ with tab2:
                     st.session_state.blacklist.append(trade['Symbol'])
                     portfolio_changed = True
                     action_taken = True
+                    trade_closed = True
 
             if not action_taken:
                 c1, c2, c3, c4, c5 = st.columns(5)
@@ -725,13 +688,12 @@ with tab2:
                 else: c3.metric("LTP", f"{price:.2f}", f"{pnl_pct:.2f}%")
                 c4.metric("Stop Loss", f"{new_sl:.2f}", help="Auto-Managed")
                 
-                # 🟢 MANUAL-SELL BLOCK: Quarantined from the AI
                 if c5.button(f"✅ CLOSE {msg}", key=f"close_{trade['Symbol']}", disabled=api_glitch):
                     closed_trade = trade.copy()
                     closed_trade.update({
                         'ExitPrice': price, 'ExitDate': now.strftime("%Y-%m-%d"), 
                         'ExitTime': now.strftime("%H:%M:%S"), 'PnL': pnl, 
-                        'Target_Label': "MANUAL_WIN" if pnl > 0 else "MANUAL_LOSS", # <--- UNIFIED HERE
+                        'Target_Label': "MANUAL_WIN" if pnl > 0 else "MANUAL_LOSS",
                         'Max_Profit_%': trade.get('Max_Profit_%', 0.0),
                         'Max_Drawdown_%': trade.get('Max_Drawdown_%', 0.0)
                     })
@@ -741,6 +703,7 @@ with tab2:
                         st.session_state.journal.append(closed_trade)
                         portfolio_changed = True
                         action_taken = True
+                        trade_closed = True
 
             if not action_taken:
                 remaining_stocks.append(trade)
@@ -748,7 +711,8 @@ with tab2:
         if portfolio_changed:
             st.session_state.portfolio = remaining_stocks
             save_portfolio_cloud(st.session_state.portfolio)
-            st.rerun()
+            if trade_closed:
+                st.rerun()
 
         st.divider()
         if total_inv > 0:
@@ -767,22 +731,20 @@ with tab2:
 # --- TAB 3: MASTER QUANT AUDIT & STRATEGY DASHBOARD ---
 with tab3:
     st.header("📊 Master Quant Analytics")
-    st.markdown("Audit mathematical edge across live portfolios, background shadow logs, and AI vetoes.")
+    st.markdown("Audit mathematical edge across live portfolios, background shadow logs, and rule vetoes.")
 
     if st.button("🔄 Force Reload Database"):
         st.cache_resource.clear()
         st.cache_data.clear()
-        # 🟢 Force a fresh pull for all databases and save to RAM
         st.session_state.journal = fetch_sheet_data("Journal")
         st.session_state.shadow_log_data = fetch_sheet_data("Agentic_Shadow_Log")
         st.rerun()
     st.divider()
 
-    # Create distinct sub-tabs aligning with your databases and master analytics
     sub_tab1, sub_tab2, sub_tab3, sub_tab4 = st.tabs([
         "🕵️ Agentic Shadow Analyzer (Incubation)", 
         "📓 Journal Analyzer (Live Capital)", 
-        "🛡️ AI Veto Tracker (Capital Saved)",
+        "🛡️ Veto Tracker (Capital Saved)",
         "🔬 Institutional Edge Scorecard"
     ])
 
@@ -794,7 +756,6 @@ with tab3:
         st.caption("Evaluating the mathematical edge of T+8 paper trades from the Agentic_Shadow_Log.")
         
         try:
-            # 🟢 Check if data is already in RAM. If not, fetch it ONCE.
             if 'shadow_log_data' not in st.session_state:
                 st.session_state.shadow_log_data = fetch_sheet_data("Agentic_Shadow_Log")
                 
@@ -804,14 +765,12 @@ with tab3:
                 df_shadow = df_shadow[~df_shadow['T8_Final_Outcome'].astype(str).str.contains("TBD")]
                 
                 if not df_shadow.empty:
-                    # Clean data and outcomes (supports both '1'/'0' and '1 (Winner)'/'0 (Loser)')
                     df_shadow['Outcome_Num'] = pd.to_numeric(
                         df_shadow['T8_Final_Outcome'].astype(str).str.strip().str.extract(r'^([01])')[0],
                         errors='coerce'
                     )
                     df_shadow = df_shadow.dropna(subset=['Outcome_Num'])
                     
-                    # Ensure Confidence is a clean numeric series
                     conf_col = df_shadow.get('Traditional_Conf_%', df_shadow.get('Traditional_Score', df_shadow.get('AI_Confidence', pd.Series(0, index=df_shadow.index))))
                     df_shadow['AI_Confidence'] = pd.to_numeric(
                         conf_col.astype(str).str.replace('%', '', regex=False).str.strip(),
@@ -820,7 +779,6 @@ with tab3:
                     ticker_col = 'Ticker' if 'Ticker' in df_shadow.columns else 'Symbol'
                     df_shadow['Clean_Symbol'] = df_shadow[ticker_col].astype(str).str.replace('.NS', '', regex=False)
 
-                    # Strictly isolate Nifty 50 setups (ignores any legacy Nifty 500 rows in the sheet)
                     df_target = df_shadow[df_shadow['Clean_Symbol'].isin(NIFTY_50)].copy()
                     display_title = "Nifty 50 (Large Cap)"
                     
@@ -841,7 +799,7 @@ with tab3:
                         pf_display = f"{shadow_pf:.2f}" if shadow_pf != float('inf') else "∞"
                         c_sa3.metric("Est. Profit Factor", pf_display, "Target: > 1.30")
 
-                        st.markdown("**AI Confidence vs. Win Rate Breakdown**")
+                        st.markdown("**Freshness Score vs. Win Rate Breakdown**")
                         bins = [0, 50, 55, 60, 65, 70, 100]
                         labels = ['< 50%', '50% - 55%', '55% - 60%', '60% - 65%', '65% - 70%', '70%+']
                         df_target['Confidence_Tier'] = pd.cut(df_target['AI_Confidence'], bins=bins, labels=labels, include_lowest=True)
@@ -854,7 +812,7 @@ with tab3:
                                 group_wins = len(group[group['Outcome_Num'] == 1])
                                 group_wr = (group_wins / group_total * 100)
                                 tier_rows.append({
-                                    'Confidence Tier': label,
+                                    'Score Tier': label,
                                     'Total Setups': group_total,
                                     'Win Rate': f"{group_wr:.1f}%"
                                 })
@@ -862,7 +820,7 @@ with tab3:
                         if tier_rows:
                             st.dataframe(pd.DataFrame(tier_rows), use_container_width=True, hide_index=True)
                         else:
-                            st.caption("No data available in confidence tiers yet.")
+                            st.caption("No data available in score tiers yet.")
                     else:
                         st.info("No completed T+8 trades found for Nifty 50.")
                 else:
@@ -877,19 +835,17 @@ with tab3:
     # ==========================================
     with sub_tab2:
         st.subheader("📓 Journal Analyzer (Live Capital)")
-        st.caption("Evaluating deployed capital, Brain head-to-head metrics, and Risk efficiency.")
+        st.caption("Evaluating deployed capital, Strategy head-to-head metrics, and Risk efficiency.")
         
         df_j = pd.DataFrame(st.session_state.journal) if st.session_state.journal else pd.DataFrame()
         
         if not df_j.empty and 'PnL' in df_j.columns:
-            # Clean Live Metrics
             df_j['PnL'] = df_j['PnL'].astype(str).str.replace(r'[₹,a-zA-Z\s]', '', regex=True)
             df_j['PnL'] = pd.to_numeric(df_j['PnL'], errors='coerce').fillna(0)
             df_j['AI_Confidence'] = pd.to_numeric(df_j.get('AI_Confidence', 70.0), errors='coerce').fillna(70.0)
             df_j['Strategy'] = df_j.get('Strategy', 'Legacy')
             
-            # --- HEAD TO HEAD: V2 vs V3 ---
-            st.markdown("### Brain Head-to-Head Scorecard")
+            st.markdown("### Strategy Head-to-Head Scorecard")
             strat_rows = []
             for strat in df_j['Strategy'].unique():
                 s_df = df_j[df_j['Strategy'] == strat]
@@ -902,7 +858,7 @@ with tab3:
                 s_pf = (s_gross_prof / s_gross_loss) if s_gross_loss > 0 else float('inf')
                 
                 strat_rows.append({
-                    'AI Strategy Tag': strat,
+                    'Strategy Tag': strat,
                     'Total Trades': s_total,
                     'Win Rate': f"{s_wr:.1f}%",
                     'Net PnL': f"₹{s_df['PnL'].sum():.2f}",
@@ -913,10 +869,9 @@ with tab3:
 
             c1, c2 = st.columns(2)
             
-            # --- THRESHOLD OPTIMIZER ---
             with c1:
                 st.markdown("### 🎛️ Live Threshold Optimizer")
-                sim_threshold = st.slider("Min. AI Confidence Threshold (%)", min_value=50.0, max_value=99.0, value=65.0, step=1.0)
+                sim_threshold = st.slider("Min. Freshness Score Threshold (%)", min_value=50.0, max_value=99.0, value=60.0, step=1.0)
                 
                 sim_trades = df_j[df_j['AI_Confidence'] >= sim_threshold]
                 vetoed_by_sim = df_j[df_j['AI_Confidence'] < sim_threshold]
@@ -935,7 +890,6 @@ with tab3:
                 if sim_threshold > 50.0:
                     st.caption(f"Strict threshold avoided **{saved_losses} losses** but missed **{missed_wins} wins**.")
 
-            # --- MFE TRAILING STOP AUDIT ---
             with c2:
                 st.markdown("### 📈 Trailing Stop Audit (MFE)")
                 if 'Max_Profit_%' in df_j.columns:
@@ -958,45 +912,43 @@ with tab3:
             st.info("Journal is empty. No live trades completed yet.")
 
     # ==========================================
-    # 3. AI VETO TRACKER
+    # 3. VETO TRACKER
     # ==========================================
     with sub_tab3:
-        st.subheader("🛡️ AI Veto Tracker (AI_Veto_Log)")
-        st.markdown("Monitors setups that looked good technically but were rejected by the AI gatekeepers, proving how much capital the models saved you.")
+        st.subheader("🛡️ Veto Tracker (AI_Veto_Log)")
+        st.markdown("Monitors setups rejected by the RSI <= 65 gatekeeper, proving how much capital the rule saved you.")
         
-        # Load the existing Ghost Dashboard logic which connects to AI_Veto_Log
         try:
             render_ghost_portfolio()
         except Exception as e:
-            st.error(f"Error loading AI Veto Tracker: {e}")
+            st.error(f"Error loading Veto Tracker: {e}")
 
     # ==========================================
     # 4. INSTITUTIONAL EDGE SCORECARD
     # ==========================================
     with sub_tab4:
         st.subheader("🔬 Institutional Edge Scorecard")
-        st.markdown("Automated quantitative audit to prove mathematical edge, AI calibration, and execution efficiency.")
+        st.markdown("Automated quantitative audit to prove mathematical edge, rule calibration, and execution efficiency.")
         
-        # Load datasets from RAM
         df_j_score = pd.DataFrame(st.session_state.journal) if st.session_state.journal else pd.DataFrame()
         
-        # 🟢 Purge manual/legacy trades. Only evaluate setups with actual AI Confidence scores.
         if not df_j_score.empty and 'AI_Confidence' in df_j_score.columns:
             df_j_score['AI_Confidence'] = pd.to_numeric(df_j_score['AI_Confidence'], errors='coerce').fillna(0)
             df_j_score = df_j_score[df_j_score['AI_Confidence'] > 0]
             
-            # 🟢 NEW: Strategy Isolation Filter
-            st.markdown("**Filter by AI Brain**")
+            # 🟢 Strategy Isolation Filter
+            st.markdown("**Filter by Strategy Engine**")
             strategy_filter = st.radio(
-                "Isolate Model Performance:", 
-                ["All Trades (Including Legacy)", "V3 Approved Only"],
+                "Isolate Engine Performance:", 
+                ["All Trades", "Quant_RSI65 Only", "V3 Legacy Only"],
                 horizontal=True,
                 label_visibility="collapsed"
             )
             st.divider()
             
-            # Apply the mathematical filter
-            if "V3" in strategy_filter:
+            if strategy_filter == "Quant_RSI65 Only":
+                df_j_score = df_j_score[df_j_score['Strategy'].astype(str).str.contains('Quant_RSI65', na=False)]
+            elif strategy_filter == "V3 Legacy Only":
                 df_j_score = df_j_score[df_j_score['Strategy'].astype(str).str.contains('V3', na=False)]
 
         shadow_mem = st.session_state.get('shadow_log_data', [])
@@ -1004,18 +956,15 @@ with tab3:
 
         c1, c2 = st.columns(2)
         
-        # --- 1. EXPECTANCY ENGINE ---
         with c1:
             st.markdown("### Step 1: Mathematical Expectancy ($E$)")
             st.latex(r"E = (W \times R) - (1 - W)")
             
-            # Prefer Live Journal Data, fallback to Shadow Log
             eval_df = df_j_score if not df_j_score.empty and 'PnL' in df_j_score.columns else df_s_score
             is_live = not df_j_score.empty and 'PnL' in df_j_score.columns
 
             if not eval_df.empty:
                 if is_live:
-                    # Live Expectancy Math
                     eval_df['PnL'] = pd.to_numeric(eval_df['PnL'].astype(str).str.replace(r'[₹,a-zA-Z\s]', '', regex=True), errors='coerce').fillna(0)
                     wins = eval_df[eval_df['PnL'] > 0]
                     losses = eval_df[eval_df['PnL'] <= 0]
@@ -1025,7 +974,6 @@ with tab3:
                     avg_loss = abs(losses['PnL'].mean()) if not losses.empty else 0
                     R = (avg_win / avg_loss) if avg_loss > 0 else 0
                 else:
-                    # Shadow Expectancy Math (using fixed 5% and 3%)
                     if 'T8_Final_Outcome' in eval_df.columns:
                         eval_df = eval_df[~eval_df['T8_Final_Outcome'].astype(str).str.contains("TBD")]
                         eval_df['Outcome_Num'] = pd.to_numeric(
@@ -1036,7 +984,7 @@ with tab3:
                         
                         wins = eval_df[eval_df['Outcome_Num'] == 1]
                         W = len(wins) / len(eval_df) if len(eval_df) > 0 else 0
-                        R = 5.0 / 3.0 # Hardcoded shadow targets
+                        R = 5.0 / 3.0
             
                 E = (W * R) - (1 - W) if len(eval_df) > 0 else 0
 
@@ -1050,7 +998,6 @@ with tab3:
             else:
                 st.info("Insufficient data to calculate mathematical expectancy.")
 
-        # --- 2. THE REVERSAL TRAP (MFE) ---
         with c2:
             st.markdown("### Step 4: The Reversal Trap Audit")
             if not df_j_score.empty and 'Max_Profit_%' in df_j_score.columns and 'PnL' in df_j_score.columns:
@@ -1075,10 +1022,8 @@ with tab3:
 
         st.divider()
 
-        # --- 3. AI CALIBRATION & MONOTONICITY ---
-        st.markdown("### Step 2 & 3: AI Monotonicity & Veto Counterfactual")
+        st.markdown("### Step 2 & 3: Freshness Monotonicity & Veto Counterfactual")
         if not df_s_score.empty and 'T8_Final_Outcome' in df_s_score.columns:
-            # Re-clean for the chart
             df_s_score = df_s_score[~df_s_score['T8_Final_Outcome'].astype(str).str.contains("TBD")]
             df_s_score['Outcome_Num'] = pd.to_numeric(
                 df_s_score['T8_Final_Outcome'].astype(str).str.strip().str.extract(r'^([01])')[0],
@@ -1092,7 +1037,7 @@ with tab3:
             ).fillna(0)
 
             bins = [0, 50, 55, 60, 65, 70, 100]
-            labels = ['Veto Zone (<50%)', '50-55%', '55-60%', '60-65%', '65-70%', 'High Conviction (70%+)']
+            labels = ['Veto Zone (<50%)', '50-55%', '55-60%', '60-65%', '65-70%', 'High Freshness (70%+)']
             df_s_score['Calibration_Tier'] = pd.cut(df_s_score['AI_Confidence'], bins=bins, labels=labels, include_lowest=True)
             
             calib_data = []
@@ -1100,11 +1045,11 @@ with tab3:
                 group = df_s_score[df_s_score['Calibration_Tier'] == label]
                 if len(group) > 0:
                     wr = (len(group[group['Outcome_Num'] == 1]) / len(group)) * 100
-                    calib_data.append({"Confidence Tier": label, "Win Rate (%)": wr, "Sample Size": len(group)})
+                    calib_data.append({"Score Tier": label, "Win Rate (%)": wr, "Sample Size": len(group)})
             
             if calib_data:
-                chart_df = pd.DataFrame(calib_data).set_index("Confidence Tier")
+                chart_df = pd.DataFrame(calib_data).set_index("Score Tier")
                 st.bar_chart(chart_df["Win Rate (%)"], color="#28a745")
-                st.caption("If this chart slopes steadily upward from left to right, your XGBoost logic is perfectly calibrated. The 'Veto Zone' bar answers your **Step 3 Veto Counterfactual**: If it is high, your AI is too strict. If it is low, the AI is saving you money.")
+                st.caption("If this chart slopes steadily upward from left to right, fresher breakouts (lower RSI / higher Freshness Score) are outperforming extended entries as expected.")
             else:
                 st.caption("Insufficient shadow data for calibration charting.")
