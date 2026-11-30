@@ -9,6 +9,6 @@
   "override_logic": {
     "reject_if_vix_above_max": false,
     "halt_live_buying_on_nifty_bleed": true,
-    "min_traditional_score_for_phantom_buy": 60.0
+    "min_freshness_score_for_phantom_buy": 60.0
   }
 }
