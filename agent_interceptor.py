@@ -32,7 +32,7 @@ def fetch_todays_shadow_log(sheet_id):
         print(f"[AGENT MEMORY ERROR] Failed to fetch memory: {e}")
         return []
 
-def evaluate_and_log_shadow_trade(ticker, entry_price, traditional_score, live_vix, nifty_intraday_pct, is_market_halted, rvol, rsi, sma200_dist, sma20_dist, wick_reject, nifty_5d, trap_score, momentum_velocity, sheet_id):
+def evaluate_and_log_shadow_trade(ticker, entry_price, freshness_score, live_vix, nifty_intraday_pct, is_market_halted, rvol, rsi, sma200_dist, sma20_dist, wick_reject, nifty_5d, trap_score, momentum_velocity, sheet_id):
     ist = pytz.timezone('Asia/Kolkata')
     
     rules = load_agent_rules()
@@ -45,26 +45,26 @@ def evaluate_and_log_shadow_trade(ticker, entry_price, traditional_score, live_v
         is_phantom = True
         halt_reason = "intraday bleed" if nifty_intraday_pct <= macro["nifty_bleed_threshold_percent"] else "Nifty below 20-SMA"
         if macro["phantom_trade_exploration_enabled"]:
-            if traditional_score >= logic["min_traditional_score_for_phantom_buy"]:
-                agent_decision, agent_thesis = "APPROVE", f"Phantom Trade: High conviction setup ({traditional_score}%) despite {halt_reason}."
+            if freshness_score >= logic["min_freshness_score_for_phantom_buy"]:
+                agent_decision, agent_thesis = "APPROVE", f"Phantom Trade: Fresh setup ({freshness_score}%) despite {halt_reason}."
             else:
-                agent_decision, agent_thesis = "REJECT", f"Phantom Reject: Score ({traditional_score}%) < {logic['min_traditional_score_for_phantom_buy']}% required during {halt_reason}."
+                agent_decision, agent_thesis = "REJECT", f"Phantom Reject: Freshness ({freshness_score}%) < {logic['min_freshness_score_for_phantom_buy']}% required during {halt_reason}."
         else:
             agent_decision, agent_thesis = "REJECT", f"System Halted ({halt_reason}): Phantom exploration disabled."
     else:
         if logic["reject_if_vix_above_max"] and live_vix > macro["max_allowable_vix"]:
             agent_decision, agent_thesis = "REJECT", f"Macro Override: Live VIX ({live_vix}) exceeds allowable limit ({macro['max_allowable_vix']})."
         else:
-            if traditional_score >= 60.0: 
-                agent_decision, agent_thesis = "APPROVE", "Approved: Traditional math strong and macro environment stable."
+            if freshness_score >= 60.0: 
+                agent_decision, agent_thesis = "APPROVE", "Approved: Fresh breakout (RSI <= 65) and macro environment stable."
             else:
-                agent_decision, agent_thesis = "REJECT", "Rejected: Weak mathematical setup."
+                agent_decision, agent_thesis = "REJECT", "Rejected: Overbought setup (RSI > 65)."
 
     now_ist = datetime.datetime.now(ist)
     today_prefix = now_ist.strftime("%Y-%m-%d")
     timestamp = now_ist.strftime("%Y-%m-%d %H:%M:%S")
     row_data = [
-        timestamp, ticker, traditional_score, live_vix, nifty_intraday_pct, 
+        timestamp, ticker, freshness_score, live_vix, nifty_intraday_pct, 
         rvol, rsi, sma200_dist, sma20_dist, wick_reject, nifty_5d, trap_score, momentum_velocity,
         str(is_phantom), agent_decision, agent_thesis, entry_price, "⏳ TBD"
     ]
