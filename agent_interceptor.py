@@ -35,7 +35,6 @@ def fetch_todays_shadow_log(sheet_id):
 def evaluate_and_log_shadow_trade(ticker, entry_price, traditional_score, live_vix, nifty_intraday_pct, is_market_halted, rvol, rsi, sma200_dist, sma20_dist, wick_reject, nifty_5d, trap_score, momentum_velocity, sheet_id):
     ist = pytz.timezone('Asia/Kolkata')
     
-    
     rules = load_agent_rules()
     macro = rules["macro_boundaries"]
     logic = rules["override_logic"]
@@ -61,8 +60,9 @@ def evaluate_and_log_shadow_trade(ticker, entry_price, traditional_score, live_v
             else:
                 agent_decision, agent_thesis = "REJECT", "Rejected: Weak mathematical setup."
 
-    ist = pytz.timezone('Asia/Kolkata')
-    timestamp = datetime.datetime.now(ist).strftime("%Y-%m-%d %H:%M:%S")
+    now_ist = datetime.datetime.now(ist)
+    today_prefix = now_ist.strftime("%Y-%m-%d")
+    timestamp = now_ist.strftime("%Y-%m-%d %H:%M:%S")
     row_data = [
         timestamp, ticker, traditional_score, live_vix, nifty_intraday_pct, 
         rvol, rsi, sma200_dist, sma20_dist, wick_reject, nifty_5d, trap_score, momentum_velocity,
@@ -71,7 +71,14 @@ def evaluate_and_log_shadow_trade(ticker, entry_price, traditional_score, live_v
 
     try:
         worksheet = connect_to_shadow_log(sheet_id)
-        worksheet.append_row(row_data)
+        all_values = worksheet.get_all_values()
+        recent_rows = all_values[-50:] if len(all_values) > 50 else all_values
+        for r in recent_rows:
+            if len(r) > 1 and str(r[0]).startswith(today_prefix) and str(r[1]).strip() == str(ticker).strip():
+                print(f"[AGENTIC SKIP] {ticker} already logged today.")
+                return agent_decision, agent_thesis
+
+        worksheet.append_row(row_data, value_input_option='USER_ENTERED')
         print(f"[AGENTIC LOG] Recorded {ticker} -> {agent_decision}")
     except Exception as e:
         print(f"[AGENT ERROR] Failed to log: {e}")
@@ -80,19 +87,19 @@ def evaluate_and_log_shadow_trade(ticker, entry_price, traditional_score, live_v
 
 def auto_grade_shadow_log(sheet_id):
     """
-    Autonomously scans BOTH Shadow Logs (Agentic and Vision), pulls bulk market history, 
-    and stamps 1 (Win) or 0 (Loss) based on your strict 3-5-3 rules inside a T+8 window.
+    Autonomously scans Agentic_Shadow_Log, pulls bulk market history, 
+    and stamps 1 (Winner) or 0 (Loser) based on strict 3-5-3 rules inside a T+8 window.
     """
     try:
         base_worksheet = connect_to_shadow_log(sheet_id)
         spreadsheet = base_worksheet.spreadsheet
-        tabs_to_grade = ["Agentic_Shadow_Log", "Vision_Shadow_Log"]
+        tabs_to_grade = ["Agentic_Shadow_Log"]
         
         for tab_name in tabs_to_grade:
             try:
                 worksheet = spreadsheet.worksheet(tab_name)
             except gspread.exceptions.WorksheetNotFound:
-                st.error(f"🚨 Missing tab in Google Sheets: '{tab_name}'")
+                print(f"[GRADER ERROR] Missing tab in Google Sheets: '{tab_name}'")
                 continue 
                 
             data = worksheet.get_all_records()
@@ -103,7 +110,7 @@ def auto_grade_shadow_log(sheet_id):
             price_col = "Entry_Price" if "Entry_Price" in headers else "Current_Price" if "Current_Price" in headers else None
             
             if "T8_Final_Outcome" not in headers or not price_col: 
-                st.error(f"🚨 {tab_name} ERROR: Missing 'T8_Final_Outcome' or Price column.")
+                print(f"[GRADER ERROR] {tab_name}: Missing 'T8_Final_Outcome' or Price column.")
                 continue
                 
             outcome_col_index = headers.index("T8_Final_Outcome") + 1
@@ -137,10 +144,10 @@ def auto_grade_shadow_log(sheet_id):
                     pending_rows.append((index, clean_row, yf_ticker, entry_price))
                     
             if not pending_rows: 
-                st.info(f"ℹ️ {tab_name}: No pending trades found (or headers couldn't be parsed).")
+                print(f"[GRADER] {tab_name}: No pending trades found.")
                 continue 
             
-            st.toast(f"🔄 {tab_name}: Analyzing {len(pending_rows)} pending trades...", icon="⏳")
+            print(f"[GRADER] {tab_name}: Analyzing {len(pending_rows)} pending trades...")
             
             live_data = yf.download(list(unique_tickers), period="3mo", threads=True, progress=False)
             
@@ -164,7 +171,7 @@ def auto_grade_shadow_log(sheet_id):
                 days_passed = (today - entry_date).days
                 
                 try:
-                    # 🟢 MULTI-INDEX & SINGLE-INDEX SAFE EXTRACTION
+                    # MULTI-INDEX & SINGLE-INDEX SAFE EXTRACTION
                     if isinstance(live_data.columns, pd.MultiIndex):
                         if yf_ticker in live_data['Close'].columns:
                             high_series = live_data['High'][yf_ticker]
@@ -194,7 +201,7 @@ def auto_grade_shadow_log(sheet_id):
                 
                 if t8_window.empty: continue
                 
-                # 🟢 THE FIX: 3-5-3 Chronological Evaluation Loop (Matching Live & Veto Logic)
+                # 3-5-3 Chronological Evaluation Loop
                 last_close = float(t8_window['Close'].iloc[-1])
                 highest_seen = entry_price
                 trade_active = True
@@ -238,8 +245,8 @@ def auto_grade_shadow_log(sheet_id):
                                 trade_active = False
                                 break
 
-                # 4. Time Decay (Day 8 Window Expiration)
-                if trade_active and days_passed >= 8:
+                # 4. Time Decay (Wait until Day 8 session completes)
+                if trade_active and days_passed > 8:
                     if trailing_active or last_close > entry_price:
                         outcome = "1 (Winner)"
                     else:
@@ -251,11 +258,12 @@ def auto_grade_shadow_log(sheet_id):
                     
             if updates:
                 worksheet.batch_update(updates)
-                st.success(f"🤖 {tab_name} COMPLETE: Graded {len(updates)} trades!")
+                print(f"[GRADER] {tab_name} COMPLETE: Graded {len(updates)} trades!")
             elif skipped_dates > 0:
-                st.warning(f"⚠️ {tab_name}: Couldn't read the date format for {skipped_dates} rows.")
+                print(f"[GRADER WARNING] {tab_name}: Couldn't read date format for {skipped_dates} rows.")
             else:
-                st.info(f"ℹ️ {tab_name}: Trades analyzed, but none have hit targets or expired yet.")
+                print(f"[GRADER] {tab_name}: No trades hit targets or expired yet.")
                 
     except Exception as e:
-        st.error(f"🚨 MASTER AUDIT CRASHED: {str(e)}")
+        print(f"[GRADER CRASH] {str(e)}")
+```[cite: 5, 6]
