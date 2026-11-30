@@ -266,4 +266,3 @@ def auto_grade_shadow_log(sheet_id):
                 
     except Exception as e:
         print(f"[GRADER CRASH] {str(e)}")
-```[cite: 5, 6]
