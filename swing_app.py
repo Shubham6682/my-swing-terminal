@@ -112,7 +112,7 @@ with st.sidebar:
         bot_active, auto_sell = False, False
 
     risk_per_trade = st.slider("Swing Risk (%)", 1.0, 8.0, 3.0)
-    max_open_positions = st.slider("Max Open Positions", 1, 15, 5, help="Caps total concurrent trades (₹10,000 each)")
+    max_open_positions = st.slider("Max Open Positions", 1, 15, 15, help="Caps total concurrent trades (₹10,000 each)")
 
     st.divider()
     st.subheader("🔔 Notification Log")
