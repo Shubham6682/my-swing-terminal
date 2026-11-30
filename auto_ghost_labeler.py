@@ -26,7 +26,6 @@ def run_automated_labeling():
 
     df = pd.DataFrame(raw_veto_data)
     
-    # 🟢 ALIGNED WITH NEW DATABASE SCHEMA
     if 'Target_Label' not in df.columns: df['Target_Label'] = "⏳ TBD"
     if 'Max_Profit_%' not in df.columns: df['Max_Profit_%'] = 0.0
     if 'Max_Drawdown_%' not in df.columns: df['Max_Drawdown_%'] = 0.0
@@ -42,6 +41,7 @@ def run_automated_labeling():
     print(f"🔍 Found {len(df_pending)} pending setups. Running 3-5-3 simulation...")
     df_pending['Date'] = pd.to_datetime(df_pending['Date'])
     labels_updated = 0
+    metrics_updated = False
 
     # 3. Process each pending setup
     for index, row in df_pending.iterrows():
@@ -51,39 +51,41 @@ def run_automated_labeling():
         veto_date = row['Date']
         
         try:
-            # 🟢 FIX: Fetch ALL data and flatten MultiIndex columns safely
             stock_data = yf.download(ticker, start=veto_date.strftime("%Y-%m-%d"), progress=False)
             if stock_data.empty: continue
             if isinstance(stock_data.columns, pd.MultiIndex):
                 stock_data.columns = stock_data.columns.get_level_values(0)
             if 'Close' not in stock_data.columns: continue
                 
-            # THE BOUNDARY FIX: Calculate the exact expiration date (T+8)
+            # Calculate the exact expiration date (T+8)
             expiration_date = veto_date + datetime.timedelta(days=MAX_DAYS)
             
-            # THE BOUNDARY FIX: Slice data to STRICTLY exist within the 8-day window
+            # Slice data to STRICTLY exist within the 8-day window
             post_veto_data = stock_data[
                 (stock_data.index.tz_localize(None) >= veto_date) & 
                 (stock_data.index.tz_localize(None) <= expiration_date)
             ]
             
-            # 🟢 DAY 0 CONTAMINATION SHIELD: Strictly begin on T+1
+            # DAY 0 CONTAMINATION SHIELD: Strictly begin on T+1
             post_veto_data = post_veto_data[post_veto_data.index.tz_localize(None).normalize() > veto_date.normalize()]
             
             if post_veto_data.empty: continue
 
-            # 🟢 START MFE/MAE INJECTION
+            # MFE/MAE INJECTION
             try:
                 highest_price_reached = float(post_veto_data['High'].max())
                 lowest_price_reached = float(post_veto_data['Low'].min())
                 
-                df.at[index, 'Max_Profit_%'] = round(((highest_price_reached - entry_price) / entry_price) * 100, 2)
-                df.at[index, 'Max_Drawdown_%'] = round(((lowest_price_reached - entry_price) / entry_price) * 100, 2)
+                new_mfe = round(((highest_price_reached - entry_price) / entry_price) * 100, 2)
+                new_mae = round(((lowest_price_reached - entry_price) / entry_price) * 100, 2)
+                if df.at[index, 'Max_Profit_%'] != new_mfe or df.at[index, 'Max_Drawdown_%'] != new_mae:
+                    df.at[index, 'Max_Profit_%'] = new_mfe
+                    df.at[index, 'Max_Drawdown_%'] = new_mae
+                    metrics_updated = True
             except Exception as e:
                 print(f"   ⚠️ Could not calculate extremes for {sym}: {e}")
-            # 🟢 END MFE/MAE INJECTION
 
-            # --- THE 3-5-3 TRAILING MATH (UPGRADED: STRICT INTRADAY RISK) ---
+            # --- THE 3-5-3 TRAILING MATH (STRICT INTRADAY RISK) ---
             highest_seen = entry_price
             trade_active = True
             trailing_active = False
@@ -127,11 +129,10 @@ def run_automated_labeling():
                             trade_active = False
                             break
 
-            # Time-Decay Check: Did the 8-day window close?
+            # Time-Decay Check: Wait until Day 8 session completes
             if trade_active:
-                if (now - veto_date).days >= MAX_DAYS:
+                if now.date() > expiration_date.date():
                     last_close = float(post_veto_data['Close'].iloc[-1])
-                    # 🟢 FIX: If it activated the +5% trail or closed above entry price on Day 8, it's a Winner!
                     if trailing_active or last_close > entry_price:
                         truth_label = "1 (Winner)"
                     else:
@@ -145,14 +146,13 @@ def run_automated_labeling():
                 labels_updated += 1
                 print(f"   ✔️ FINALIZED: {sym} -> {truth_label}")
 
-            time.sleep(0.5) # Prevent Yahoo API ban
+            time.sleep(0.5)
 
         except Exception as e:
             print(f"   ❌ Error evaluating {sym}: {e}")
 
-    # 4. Push updates to Cloud ONLY if changes were made
-    # 🟢 UPGRADED: Force sync if any pending trades exist so rolling extremes update live
-    if labels_updated > 0 or not df_pending.empty:
+    # 4. Push updates to Cloud ONLY if a label or metric actually changed
+    if labels_updated > 0 or metrics_updated:
         print(f"\n🚀 Step 3: Pushing updated matrix to Google Sheets...")
         if sync_ghost_labels_to_cloud(df):
             print("✅ SUCCESS! Cloud database updated with latest rolling metrics.")
@@ -163,3 +163,4 @@ def run_automated_labeling():
 
 if __name__ == "__main__":
     run_automated_labeling()
+```[cite: 3, 11]
