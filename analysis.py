@@ -130,20 +130,26 @@ def run_advanced_audit(journal_df):
                     buy_px, exit_px = float(trade['BuyPrice']), float(trade['ExitPrice'])
                     mfe, mae = buy_px, buy_px
                     
-                    if not hist_data.empty and tck in hist_data['High'].columns:
+                    high_part = hist_data['High'] if not hist_data.empty and 'High' in hist_data else pd.DataFrame()
+                    low_part = hist_data['Low'] if not hist_data.empty and 'Low' in hist_data else pd.DataFrame()
+                    has_tck = (isinstance(high_part, pd.DataFrame) and tck in high_part.columns) or isinstance(high_part, pd.Series)
+
+                    if has_tck:
                         try:
-                            # --- TIME MACHINE CRASH FIX ---
-                            if pd.isna(trade.get('EntryTime')) or trade.get('EntryTime') == '':
-                                entry_dt = pd.to_datetime(trade['Date']).tz_localize(None)
+                            date_str = pd.Timestamp(trade['Date']).strftime('%Y-%m-%d')
+                            exit_date_str = pd.Timestamp(trade['ExitDate']).strftime('%Y-%m-%d')
+
+                            if pd.isna(trade.get('EntryTime')) or str(trade.get('EntryTime')).strip() == '':
+                                entry_dt = pd.to_datetime(date_str)
                             else:
-                                entry_dt = pd.to_datetime(f"{trade['Date']} {trade['EntryTime']}").tz_localize(None)
-                                
-                            exit_dt = pd.to_datetime(f"{trade['ExitDate']} {trade['ExitTime']}").tz_localize(None)
+                                entry_dt = pd.to_datetime(f"{date_str} {trade['EntryTime']}")
+
+                            exit_time = str(trade.get('ExitTime', '15:30:00')).strip() or '15:30:00'
+                            exit_dt = pd.to_datetime(f"{exit_date_str} {exit_time}")
                             
-                            t_high = hist_data['High'][tck].dropna()
-                            t_low = hist_data['Low'][tck].dropna()
+                            t_high = high_part[tck].dropna() if isinstance(high_part, pd.DataFrame) else high_part.dropna()
+                            t_low = low_part[tck].dropna() if isinstance(low_part, pd.DataFrame) else low_part.dropna()
                             
-                            # 🟢 FIX 1: Convert to IST BEFORE removing localization
                             if t_high.index.tz is not None:
                                 t_high.index = t_high.index.tz_convert('Asia/Kolkata').tz_localize(None)
                             if t_low.index.tz is not None:
@@ -152,9 +158,10 @@ def run_advanced_audit(journal_df):
                             window_h = t_high[(t_high.index >= entry_dt) & (t_high.index <= exit_dt)]
                             window_l = t_low[(t_low.index >= entry_dt) & (t_low.index <= exit_dt)]
                             
-                            if not window_h.empty: mfe = window_h.max()
-                            if not window_l.empty: mae = window_l.min()
-                        except: pass 
+                            if not window_h.empty: mfe = float(window_h.max())
+                            if not window_l.empty: mae = float(window_l.min())
+                        except Exception:
+                            pass 
                     
                     if mfe == buy_px and exit_px > buy_px: mfe = exit_px
                     if mae == buy_px and exit_px < buy_px: mae = exit_px
