@@ -4,7 +4,6 @@ import yfinance as yf
 import datetime
 import pytz
 
-# Added the new sync function to the imports (modified for read-only)
 from database import fetch_sheet_data
 
 def render_ghost_portfolio():
@@ -12,7 +11,7 @@ def render_ghost_portfolio():
     now = datetime.datetime.now(ist)
 
     st.markdown("### 👻 The Ghost Portfolio (Forward-Return Tracker)")
-    st.caption("Tracks vetoed setups to see what the AI missed, creating a labeled feedback loop for V3 training.")
+    st.caption("Tracks setups vetoed by the RSI <= 65 gatekeeper using exact intraday 3-5-3 simulation.")
     
     with st.expander("⚙️ Ghost Tracker Parameters (T+N Rules)", expanded=False):
         c1, c2, c3 = st.columns(3)
@@ -21,7 +20,7 @@ def render_ghost_portfolio():
         max_days = c3.slider("Max Lifespan (T+N Days)", 3, 15, 8)
 
     # --- 1. LOAD THE VETO DATA ---
-    with st.spinner("Loading AI Vetoes from Cloud..."):
+    with st.spinner("Loading Vetoes from Cloud..."):
         raw_veto_data = fetch_sheet_data("AI_Veto_Log")
 
     if not raw_veto_data:
@@ -30,101 +29,119 @@ def render_ghost_portfolio():
 
     df = pd.DataFrame(raw_veto_data)
     
-    df['Date'] = pd.to_datetime(df['Date'])
+    df['Date'] = pd.to_datetime(df['Date'], errors='coerce')
     df['Price'] = pd.to_numeric(df['Price'], errors='coerce')
-    
-    # We copy the full dataframe (no filtering out old trades) so we can evaluate them for Time Decay
-    df_active = df.copy()
+    df_active = df.dropna(subset=['Date', 'Price']).copy()
 
-    # --- 2. FETCH LIVE MARKET DATA ---
-    unique_tickers = [f"{sym}.NS" for sym in df_active['Symbol'].unique()]
+    if df_active.empty:
+        st.info("No valid veto records with Date and Price found.")
+        return
+
+    # --- 2. FETCH LIVE MARKET DATA (High, Low, Close for accurate 3-5-3 simulation) ---
+    unique_tickers = [f"{str(sym).replace('.NS', '').strip()}.NS" for sym in df_active['Symbol'].dropna().unique()]
     
     with st.spinner(f"Syncing live market data for {len(unique_tickers)} vetoed stocks..."):
         try:
-            live_data = yf.download(unique_tickers, period="1y", progress=False)['Close']
+            live_data = yf.download(unique_tickers, period="1y", progress=False)
         except Exception as e:
             st.error(f"Market Data Error: {e}")
             live_data = pd.DataFrame()
 
-    # --- 3. THE AI LABELING ENGINE ---
+    # --- 3. THE 3-5-3 SIMULATION ENGINE ---
     results = []
     missed_winners = 0
     dodged_bullets = 0
     in_progress = 0
     
-    # Trailing Activation Target linked to your Streamlit slider
     trail_activation_pct = target_pct  
     
     for index, row in df_active.iterrows():
-        sym = row['Symbol']
+        sym = str(row['Symbol']).replace('.NS', '').strip()
         ticker = f"{sym}.NS"
-        entry_price = row['Price']
+        entry_price = float(row['Price'])
         veto_date = row['Date'].strftime("%Y-%m-%d")
         
-        current_price = entry_price
-        
         if not live_data.empty:
-            if len(unique_tickers) == 1:
-                stock_series = live_data.dropna()
+            if isinstance(live_data.columns, pd.MultiIndex):
+                if ticker in live_data['Close'].columns:
+                    stock_df = pd.DataFrame({
+                        'High': live_data['High'][ticker],
+                        'Low': live_data['Low'][ticker],
+                        'Close': live_data['Close'][ticker]
+                    }).dropna()
+                else:
+                    stock_df = pd.DataFrame()
             else:
-                stock_series = live_data[ticker].dropna() if ticker in live_data.columns else pd.Series()
+                stock_df = live_data[['High', 'Low', 'Close']].dropna()
             
-            if not stock_series.empty:
+            if not stock_df.empty:
                 expiration_date = row['Date'] + datetime.timedelta(days=max_days)
-                post_veto_data = stock_series[
-                    (stock_series.index.tz_localize(None).normalize() > row['Date'].normalize()) &
-                    (stock_series.index.tz_localize(None) <= expiration_date)
+                idx_naive = stock_df.index.tz_localize(None)
+                post_veto_data = stock_df[
+                    (idx_naive.normalize() > row['Date'].normalize()) &
+                    (idx_naive <= expiration_date)
                 ]
                 
                 if not post_veto_data.empty:
-                    current_price = float(post_veto_data.iloc[-1])
-                    
-                    # Chronological Trailing Simulator Initial State
+                    current_price = float(post_veto_data['Close'].iloc[-1])
                     highest_seen = entry_price
                     trade_active = True
+                    trailing_active = False
                     final_exit_price = current_price
                     status = "In Progress"
                     truth_label = "⏳ TBD"
                     current_active_sl = entry_price * (1 - (abs(stop_pct)/100))
-                    
-                    # Track days elapsed for the Time Decay check
-                    days_elapsed = (now.replace(tzinfo=None) - row['Date']).days
 
-                    for date, price in post_veto_data.items():
+                    for _, day_row in post_veto_data.iterrows():
                         if not trade_active: break
                         
-                        if price > highest_seen:
-                            highest_seen = price
-                            
-                        live_pct = ((price - entry_price) / entry_price) * 100
-                        peak_pct = ((highest_seen - entry_price) / entry_price) * 100
-                        
+                        day_high = float(day_row['High'])
+                        day_low = float(day_row['Low'])
+                        day_close = float(day_row['Close'])
+                        live_low_pct = ((day_low - entry_price) / entry_price) * 100
+
                         # Condition 1: Hard Stop Loss Hit BEFORE trailing activates
-                        if live_pct <= stop_pct and peak_pct < trail_activation_pct:
-                            final_exit_price = price
+                        if not trailing_active and live_low_pct <= stop_pct:
+                            final_exit_price = current_active_sl
                             trade_active = False
                             status = "🛡️ Dodged Bullet (Stop Hit)"
                             truth_label = "0 (Loser)"
                             dodged_bullets += 1
-                            
-                        # Condition 2: Trailing Stop Logic (Activated at target_pct)
-                        elif peak_pct >= trail_activation_pct:
-                            trailing_sl_price = highest_seen * (1 - (abs(stop_pct)/100))
-                            current_active_sl = trailing_sl_price
-                            
-                            if price <= trailing_sl_price:
-                                final_exit_price = price
+                            break
+
+                        # Condition 2: Trailing Stop Logic (Already Active)
+                        if trailing_active:
+                            if day_high > highest_seen:
+                                highest_seen = day_high
+                            current_active_sl = highest_seen * (1 - (abs(stop_pct)/100))
+                            if day_low <= current_active_sl:
+                                final_exit_price = current_active_sl
                                 trade_active = False
                                 status = "🚨 Missed Winner (Trailed Out)"
                                 truth_label = "1 (Winner)"
                                 missed_winners += 1
+                                break
+                        else:
+                            # Condition 3: Check for Trailing Activation (+5%)
+                            if day_high > highest_seen:
+                                highest_seen = day_high
+                            peak_pct = ((highest_seen - entry_price) / entry_price) * 100
+                            if peak_pct >= trail_activation_pct:
+                                trailing_active = True
+                                current_active_sl = highest_seen * (1 - (abs(stop_pct)/100))
+                                if day_close <= current_active_sl:
+                                    final_exit_price = current_active_sl
+                                    trade_active = False
+                                    status = "🚨 Missed Winner (Trailed Out)"
+                                    truth_label = "1 (Winner)"
+                                    missed_winners += 1
+                                    break
 
-                    # 🟢 Reality Check 2: Expiration Logic (Time Decay)
+                    # Condition 4: Expiration Logic (Time Decay after Day 8 closes)
                     if trade_active:
-                        peak_pct = ((highest_seen - entry_price) / entry_price) * 100
-                        if days_elapsed >= max_days:
+                        if now.date() > expiration_date.date():
                             final_exit_price = current_price
-                            if peak_pct >= trail_activation_pct or final_exit_price > entry_price:
+                            if trailing_active or final_exit_price > entry_price:
                                 status = "🚨 Missed Winner (Time Exit)"
                                 truth_label = "1 (Winner)"
                                 missed_winners += 1
@@ -135,7 +152,6 @@ def render_ghost_portfolio():
                         else:
                             in_progress += 1
 
-                    # Calculate final simulated metrics
                     simulated_pnl = ((final_exit_price - entry_price) / entry_price) * 100
                     max_gain = ((highest_seen - entry_price) / entry_price) * 100
                     
@@ -151,7 +167,6 @@ def render_ghost_portfolio():
                         "AI_Confidence": row.get('AI_Confidence', 0),
                         "Target_Label": truth_label
                     })
-                # 🟢 THE FIX: Safely render brand-new vetoes while waiting on Yahoo Finance
                 else:
                     results.append({
                         "Date Vetoed": veto_date,
@@ -171,8 +186,8 @@ def render_ghost_portfolio():
     # --- 4. RENDER UI DASHBOARD ---
     st.divider()
     c1, c2, c3 = st.columns(3)
-    c1.metric("🚨 Missed Winners (AI was wrong)", missed_winners)
-    c2.metric("🛡️ Dodged Bullets (AI was right)", dodged_bullets)
+    c1.metric("🚨 Missed Winners (Rule was wrong)", missed_winners)
+    c2.metric("🛡️ Dodged Bullets (Rule was right)", dodged_bullets)
     c3.metric("⏳ Still Chopping", in_progress)
     
     def highlight_status(s):
@@ -183,19 +198,18 @@ def render_ghost_portfolio():
     if not df_results.empty:
         st.dataframe(df_results.style.apply(highlight_status, axis=1), use_container_width=True, hide_index=True)
 
-    # --- 5. CLOUD SYNC LOGIC FOR V3 PIPELINE ---
+    # --- 5. VETO AUDIT EXPORT ---
     if not df_results.empty:
         completed_trades = df_results[df_results['Target_Label'] != "⏳ TBD"]
         if not completed_trades.empty:
             st.divider()
-            st.markdown("### 💾 V3 Training Pipeline")
-            st.caption(f"✅ The AI has {len(completed_trades)} definitive labels ready for V3 training. (Cloud Sync managed by Morning Startup)")
+            st.markdown("### 💾 Veto Audit Export")
+            st.caption(f"✅ {len(completed_trades)} finalized veto outcomes available for export. (Cloud Sync managed by Morning Startup)")
             
-            # Safe, read-only CSV download
             csv = completed_trades.to_csv(index=False).encode('utf-8')
             st.download_button(
-                label="⬇️ Download Backup CSV",
+                label="⬇️ Download Audit CSV",
                 data=csv,
-                file_name=f"ai_v3_training_data_{now.strftime('%Y%m%d')}.csv",
+                file_name=f"veto_audit_{now.strftime('%Y%m%d')}.csv",
                 mime="text/csv",
             )
