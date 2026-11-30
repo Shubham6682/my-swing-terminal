@@ -186,7 +186,7 @@ def run_advanced_audit(journal_df):
         st.success("✅ Intraday Enrichment Complete! (Data Cached)")
         st.dataframe(st.session_state.enrichment_data, use_container_width=True, hide_index=True)
         
-        # --- 5. AUTOMATED AI CONCLUSION & ACTION PLAN ---
+        # --- 5. AUTOMATED QUANT CONCLUSION & ACTION PLAN ---
         st.divider()
         st.markdown("### 🧠 Automated Quant Conclusion & Action Plan")
         
