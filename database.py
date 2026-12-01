@@ -143,6 +143,8 @@ def log_rule_veto(trade):
         float(trade.get("Trap_Score", 0.0)), 
         float(trade.get("Momentum_Velocity", 0.0)),
         "⏳ TBD",
+        0.0,
+        0.0,
     ]
     
     try:
@@ -160,7 +162,7 @@ def log_rule_veto(trade):
                     return True 
             
             if not all_values:
-                headers = ["Date", "Time", "Symbol", "Price", "Freshness_Score", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "Target_Label"]
+                headers = ["Date", "Time", "Symbol", "Price", "Freshness_Score", "VIX", "Nifty_Trend", "RVol", "RSI", "SMA200_Dist", "SMA20_Dist", "Wick_Reject", "Nifty_5D", "Trap_Score", "Momentum_Velocity", "Target_Label", "Max_Profit_%", "Max_Drawdown_%"]
                 sheet.append_row(headers)
             
             sheet.append_row(row_data)
