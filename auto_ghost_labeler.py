@@ -30,6 +30,9 @@ def run_automated_labeling():
     if 'Max_Profit_%' not in df.columns: df['Max_Profit_%'] = 0.0
     if 'Max_Drawdown_%' not in df.columns: df['Max_Drawdown_%'] = 0.0
 
+    df['Max_Profit_%'] = pd.to_numeric(df['Max_Profit_%'], errors='coerce').fillna(0.0)
+    df['Max_Drawdown_%'] = pd.to_numeric(df['Max_Drawdown_%'], errors='coerce').fillna(0.0)
+
     # 2. Isolate only the setups that are still chopping
     mask_pending = df['Target_Label'].isin(["", "⏳ TBD", None])
     df_pending = df[mask_pending].copy()
