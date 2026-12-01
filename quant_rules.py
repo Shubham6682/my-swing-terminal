@@ -1,3 +1,4 @@
+import math
 import streamlit as st
 
 # Permanent Deterministic Quant Rules (Zero ML, Zero Retraining)
@@ -23,8 +24,9 @@ def evaluate_swing_rule(rule_config, stock_data, macro_data, threshold=0.60):
         return False, 0.0
     try:
         rsi = float(stock_data.get("RSI", 100.0))
+        if math.isnan(rsi):
+            return False, 0.0
         max_rsi = float(rule_config.get("max_rsi", MAX_ENTRY_RSI))
-
         is_approved = rsi <= max_rsi
 
         # Transparent Freshness Score:
