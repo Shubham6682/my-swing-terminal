@@ -435,7 +435,7 @@ with tab1:
 
                 if symbol in st.session_state.signal_history:
                     signal_time = st.session_state.signal_history[symbol]
-                    start_time_obj = datetime.datetime.strptime(signal_time, "%H:%M").time()
+                    start_time_obj = datetime.datetime.strptime(str(signal_time).strip()[:5], "%H:%M").time()
                     cutoff_start = datetime.time(10, 0)
                     cutoff_now = datetime.time(15, 0)
 
