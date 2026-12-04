@@ -146,6 +146,12 @@ with st.sidebar:
             else:
                 st.session_state.db_connected = False
                 st.error("❌ Failed")
+        if st.button("🔄 Run Graders Now"):
+            with st.spinner("Updating Shadow Log & Rule Veto Log..."):
+                sheet_id = st.secrets["gcp_service_account"]["sheet_id"]
+                auto_grade_shadow_log(sheet_id)
+                status_msg = run_automated_labeling()
+                st.info(status_msg)
 
     st.divider()
     st.subheader("🛠️ Emergency API Override")
