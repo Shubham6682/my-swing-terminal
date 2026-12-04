@@ -1,169 +1,245 @@
-import pandas as pd
-import yfinance as yf
 import datetime
+import gspread
+import pandas as pd
 import pytz
-import time
+import streamlit as st
+import yfinance as yf
+from oauth2client.service_account import ServiceAccountCredentials
 
-# Import your existing database functions
-from database import fetch_sheet_data, sync_ghost_labels_to_cloud
 
-# --- THE 3-5-3 SYSTEM PARAMETERS ---
-TARGET_PCT = 5.0
-STOP_PCT = -3.0
-MAX_DAYS = 8
+def _connect_rule_veto_sheet():
+    scope = [
+        "https://spreadsheets.google.com/feeds",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    credentials_dict = dict(st.secrets["gcp_service_account"])
+    sheet_id = credentials_dict["sheet_id"]
+    creds = ServiceAccountCredentials.from_json_keyfile_dict(credentials_dict, scope)
+    client = gspread.authorize(creds)
+    return client.open_by_key(sheet_id).worksheet("Rule_Veto_Log")
+
+
+def _extract_ohlc(live_data, yf_ticker):
+    """Safely extracts High, Low, Close for both single-ticker and multi-ticker yfinance outputs."""
+    if isinstance(live_data.columns, pd.MultiIndex):
+        level_0 = live_data.columns.get_level_values(0)
+        level_1 = live_data.columns.get_level_values(1)
+
+        if "Close" in level_0 and yf_ticker in level_1:
+            high_s = live_data["High"][yf_ticker]
+            low_s = live_data["Low"][yf_ticker]
+            close_s = live_data["Close"][yf_ticker]
+        elif yf_ticker in level_0 and "Close" in level_1:
+            high_s = live_data[yf_ticker]["High"]
+            low_s = live_data[yf_ticker]["Low"]
+            close_s = live_data[yf_ticker]["Close"]
+        else:
+            return pd.DataFrame()
+    else:
+        if not all(c in live_data.columns for c in ("High", "Low", "Close")):
+            return pd.DataFrame()
+        high_s = live_data["High"]
+        low_s = live_data["Low"]
+        close_s = live_data["Close"]
+
+    return pd.DataFrame(
+        {
+            "High": pd.to_numeric(high_s.squeeze(), errors="coerce"),
+            "Low": pd.to_numeric(low_s.squeeze(), errors="coerce"),
+            "Close": pd.to_numeric(close_s.squeeze(), errors="coerce"),
+        }
+    ).dropna()
+
+
+def _parse_date(raw_value):
+    raw_date = str(raw_value).split(" ")[0].strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y"):
+        try:
+            return datetime.datetime.strptime(raw_date, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def _safe_float(val, default=0.0):
+    try:
+        cleaned = str(val).replace(",", "").replace("₹", "").replace("%", "").strip()
+        return float(cleaned) if cleaned != "" else default
+    except (ValueError, TypeError):
+        return default
+
 
 def run_automated_labeling():
-    ist = pytz.timezone('Asia/Kolkata')
-    now = datetime.datetime.now(ist).replace(tzinfo=None)
+    """
+    Scans Rule_Veto_Log, updates rolling Max_Profit_% (MFE) and Max_Drawdown_% (MAE)
+    from T+1 onward, and stamps 1 (Winner) or 0 (Loser) under strict 3-5-3 + T+8 rules.
+    """
+    try:
+        worksheet = _connect_rule_veto_sheet()
+        raw_headers = worksheet.row_values(1)
+        headers = [str(h).strip() for h in raw_headers]
+        data = worksheet.get_all_records()
 
-    print(f"🤖 [AUTO-LABELER] Booting up at {now.strftime('%H:%M:%S')} IST...")
-    
-    # 1. Fetch Cloud Data
-    raw_veto_data = fetch_sheet_data("Rule_Veto_Log")
-    if not raw_veto_data:
-        print("❌ Database connection failed or empty.")
-        return
+        required_cols = ("Target_Label", "Max_Profit_%", "Max_Drawdown_%")
+        missing = [c for c in required_cols if c not in headers]
+        if missing:
+            msg = f"[AUTO-LABELER ERROR] Missing columns in Rule_Veto_Log: {missing}"
+            print(msg)
+            return msg
 
-    df = pd.DataFrame(raw_veto_data)
-    
-    if 'Target_Label' not in df.columns: df['Target_Label'] = "⏳ TBD"
-    if 'Max_Profit_%' not in df.columns: df['Max_Profit_%'] = 0.0
-    if 'Max_Drawdown_%' not in df.columns: df['Max_Drawdown_%'] = 0.0
+        label_col = headers.index("Target_Label") + 1
+        mfe_col = headers.index("Max_Profit_%") + 1
+        mae_col = headers.index("Max_Drawdown_%") + 1
 
-    df['Max_Profit_%'] = pd.to_numeric(df['Max_Profit_%'], errors='coerce').fillna(0.0).astype(float)
-    df['Max_Drawdown_%'] = pd.to_numeric(df['Max_Drawdown_%'], errors='coerce').fillna(0.0).astype(float)
+        ist = pytz.timezone("Asia/Kolkata")
+        today = datetime.datetime.now(ist).date()
 
-    # 2. Isolate only the setups that are still chopping
-    mask_pending = df['Target_Label'].isin(["", "⏳ TBD", None])
-    df_pending = df[mask_pending].copy()
+        pending_rows = []
+        unique_tickers = set()
 
-    if df_pending.empty:
-        print("✅ [AUTO-LABELER] All setups are finalized. No pending vetoes to process.")
-        return
+        for index, row in enumerate(data):
+            clean_row = {str(k).strip(): v for k, v in row.items()}
+            current_label = str(clean_row.get("Target_Label", "")).strip()
 
-    print(f"🔍 Found {len(df_pending)} pending setups. Running 3-5-3 simulation...")
-    df_pending['Date'] = pd.to_datetime(df_pending['Date'])
-    labels_updated = 0
-    metrics_updated = False
+            if "TBD" in current_label or current_label == "":
+                entry_price = _safe_float(clean_row.get("Price", 0.0), 0.0)
+                symbol = str(clean_row.get("Symbol", "")).strip()
+                if entry_price <= 0 or not symbol:
+                    continue
 
-    # 3. Process each pending setup
-    for index, row in df_pending.iterrows():
-        sym = row['Symbol']
-        ticker = f"{sym}.NS"
-        entry_price = float(row['Price'])
-        veto_date = row['Date']
-        
-        try:
-            stock_data = yf.download(ticker, start=veto_date.strftime("%Y-%m-%d"), progress=False)
-            if stock_data.empty: continue
-            if isinstance(stock_data.columns, pd.MultiIndex):
-                stock_data.columns = stock_data.columns.get_level_values(0)
-            if 'Close' not in stock_data.columns: continue
-                
-            # Calculate the exact expiration date (T+8)
-            expiration_date = veto_date + datetime.timedelta(days=MAX_DAYS)
-            
-            # Slice data to STRICTLY exist within the 8-day window
-            post_veto_data = stock_data[
-                (stock_data.index.tz_localize(None) >= veto_date) & 
-                (stock_data.index.tz_localize(None) <= expiration_date)
-            ]
-            
-            # DAY 0 CONTAMINATION SHIELD: Strictly begin on T+1
-            post_veto_data = post_veto_data[post_veto_data.index.tz_localize(None).normalize() > veto_date.normalize()]
-            
-            if post_veto_data.empty: continue
+                yf_ticker = f"{symbol}.NS" if not symbol.endswith(".NS") else symbol
+                unique_tickers.add(yf_ticker)
+                pending_rows.append((index, clean_row, yf_ticker, entry_price))
 
-            # MFE/MAE INJECTION
-            try:
-                highest_price_reached = float(post_veto_data['High'].max())
-                lowest_price_reached = float(post_veto_data['Low'].min())
-                
-                new_mfe = round(((highest_price_reached - entry_price) / entry_price) * 100, 2)
-                new_mae = round(((lowest_price_reached - entry_price) / entry_price) * 100, 2)
-                if df.at[index, 'Max_Profit_%'] != new_mfe or df.at[index, 'Max_Drawdown_%'] != new_mae:
-                    df.at[index, 'Max_Profit_%'] = new_mfe
-                    df.at[index, 'Max_Drawdown_%'] = new_mae
-                    metrics_updated = True
-            except Exception as e:
-                print(f"   ⚠️ Could not calculate extremes for {sym}: {e}")
+        if not pending_rows:
+            msg = "[AUTO-LABELER] Rule_Veto_Log: No pending setups found."
+            print(msg)
+            return msg
 
-            # --- THE 3-5-3 TRAILING MATH (STRICT INTRADAY RISK) ---
+        print(f"[AUTO-LABELER] Analyzing {len(pending_rows)} pending vetoes...")
+        live_data = yf.download(
+            list(unique_tickers), period="1mo", threads=False, progress=False
+        )
+
+        if live_data is None or live_data.empty:
+            msg = "[AUTO-LABELER WARNING] yfinance returned empty data."
+            print(msg)
+            return msg
+
+        updates = []
+        updated_row_count = 0
+
+        for index, clean_row, yf_ticker, entry_price in pending_rows:
+            veto_date = _parse_date(clean_row.get("Date", ""))
+            if not veto_date:
+                continue
+
+            stock_df = _extract_ohlc(live_data, yf_ticker)
+            if stock_df.empty:
+                continue
+
+            expiration_date = veto_date + datetime.timedelta(days=8)
+            stock_dates = pd.to_datetime(stock_df.index).date
+            post_veto = stock_df[(stock_dates > veto_date) & (stock_dates <= expiration_date)]
+
+            # Day 0 Contamination Shield: wait until T+1 session data exists
+            if post_veto.empty:
+                continue
+
+            days_passed = (today - veto_date).days
+            last_close = float(post_veto["Close"].iloc[-1])
             highest_seen = entry_price
+            max_profit_pct = 0.0
+            max_dd_pct = 0.0
             trade_active = True
             trailing_active = False
-            truth_label = "⏳ TBD"
-            
-            for date, daily_data in post_veto_data.iterrows():
-                if not trade_active: break
-                
-                day_high = float(daily_data['High'])
-                day_low = float(daily_data['Low'])
-                day_close = float(daily_data['Close'])
-                
-                live_low_pct = ((day_low - entry_price) / entry_price) * 100
-                
-                # 1. Check Hard Stop FIRST (before updating today's high) if trailing hasn't activated yet
-                if not trailing_active and live_low_pct <= STOP_PCT:
-                    truth_label = "0 (Loser)"
+            outcome = "⏳ TBD"
+
+            for _, day_row in post_veto.iterrows():
+                if not trade_active:
+                    break
+
+                day_high = float(day_row["High"])
+                day_low = float(day_row["Low"])
+                day_close = float(day_row["Close"])
+
+                live_high_pct = ((day_high - entry_price) / entry_price) * 100.0
+                live_low_pct = ((day_low - entry_price) / entry_price) * 100.0
+
+                if live_low_pct < max_dd_pct:
+                    max_dd_pct = live_low_pct
+
+                # 1. Hard Stop BEFORE Trailing Activation
+                if not trailing_active and live_low_pct <= -3.0:
+                    outcome = "0 (Loser)"
                     trade_active = False
                     break
-                
-                # 2. If trailing was already active from a prior day, check if today's low hit the trail
+
+                if live_high_pct > max_profit_pct:
+                    max_profit_pct = live_high_pct
+
+                # 2. Trailing Stop Check (if already active)
                 if trailing_active:
                     if day_high > highest_seen:
                         highest_seen = day_high
-                    trailing_sl_price = highest_seen * (1 - (abs(STOP_PCT)/100))
-                    if day_low <= trailing_sl_price:
-                        truth_label = "1 (Winner)"
+                    trailing_sl = highest_seen * 0.97
+                    if day_low <= trailing_sl:
+                        outcome = "1 (Winner)"
                         trade_active = False
                         break
                 else:
-                    # 3. Check if today's high activates the +5% trailing stop
+                    # 3. Trailing Stop Activation (+5%)
                     if day_high > highest_seen:
                         highest_seen = day_high
-                    peak_pct = ((highest_seen - entry_price) / entry_price) * 100
-                    if peak_pct >= TARGET_PCT:
+                    peak_pct = ((highest_seen - entry_price) / entry_price) * 100.0
+                    if peak_pct >= 5.0:
                         trailing_active = True
-                        trailing_sl_price = highest_seen * (1 - (abs(STOP_PCT)/100))
-                        # On activation day, use Close (not morning Low) to avoid same-candle look-ahead bug
-                        if day_close <= trailing_sl_price:
-                            truth_label = "1 (Winner)"
+                        trailing_sl = highest_seen * 0.97
+                        if day_close <= trailing_sl:
+                            outcome = "1 (Winner)"
                             trade_active = False
                             break
 
-            # Time-Decay Check: Wait until Day 8 session completes
-            if trade_active:
-                if now.date() > expiration_date.date():
-                    last_close = float(post_veto_data['Close'].iloc[-1])
-                    if trailing_active or last_close > entry_price:
-                        truth_label = "1 (Winner)"
-                    else:
-                        truth_label = "0 (Loser)"
+            # 4. Time Decay after Day 8 session completes
+            if trade_active and days_passed > 8:
+                if trailing_active or last_close > entry_price:
+                    outcome = "1 (Winner)"
                 else:
-                    truth_label = "⏳ TBD"
-            
-            # Apply update if the label changed from TBD
-            if truth_label != "⏳ TBD":
-                df.at[index, 'Target_Label'] = truth_label
-                labels_updated += 1
-                print(f"   ✔️ FINALIZED: {sym} -> {truth_label}")
+                    outcome = "0 (Loser)"
 
-            time.sleep(0.5)
+            new_mfe = round(max_profit_pct, 2)
+            new_mae = round(max_dd_pct, 2)
+            old_label = str(clean_row.get("Target_Label", "")).strip()
+            old_mfe = round(_safe_float(clean_row.get("Max_Profit_%", 0.0), 0.0), 2)
+            old_mae = round(_safe_float(clean_row.get("Max_Drawdown_%", 0.0), 0.0), 2)
 
-        except Exception as e:
-            print(f"   ❌ Error evaluating {sym}: {e}")
+            if outcome != old_label or new_mfe != old_mfe or new_mae != old_mae:
+                row_num = index + 2
+                updates.append({
+                    "range": gspread.utils.rowcol_to_a1(row_num, label_col),
+                    "values": [[outcome]],
+                })
+                updates.append({
+                    "range": gspread.utils.rowcol_to_a1(row_num, mfe_col),
+                    "values": [[new_mfe]],
+                })
+                updates.append({
+                    "range": gspread.utils.rowcol_to_a1(row_num, mae_col),
+                    "values": [[new_mae]],
+                })
+                updated_row_count += 1
 
-    # 4. Push updates to Cloud ONLY if a label or metric actually changed
-    if labels_updated > 0 or metrics_updated:
-        print(f"\n🚀 Step 3: Pushing updated matrix to Google Sheets...")
-        if sync_ghost_labels_to_cloud(df):
-            print("✅ SUCCESS! Cloud database updated with latest rolling metrics.")
-        else:
-            print("❌ FAILED to write to Google Sheets.")
-    else:
-        print("⏳ Vault is entirely clean. No cloud updates required.")
+        if updates:
+            worksheet.batch_update(updates)
+            msg = f"[AUTO-LABELER] SUCCESS: Updated {updated_row_count} Rule_Veto_Log row(s)."
+            print(msg)
+            return msg
 
-if __name__ == "__main__":
-    run_automated_labeling()
+        msg = "[AUTO-LABELER] Rule_Veto_Log: Checked pending rows; no new changes yet."
+        print(msg)
+        return msg
 
+    except Exception as e:
+        msg = f"[AUTO-LABELER CRASH] {e}"
+        print(msg)
+        return msg
