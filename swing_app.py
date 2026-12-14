@@ -17,6 +17,7 @@ from indicators import calculate_rsi
 from database import init_google_sheet, fetch_sheet_data, save_portfolio_cloud, log_trade_journal, log_rule_veto, log_signal_cloud, load_signals_from_cloud
 from agent_interceptor import evaluate_and_log_shadow_trade, auto_grade_shadow_log, fetch_todays_shadow_log
 from auto_ghost_labeler import run_automated_labeling
+from portfolio_triage import render_portfolio_triage_tab
 
 # --- 1. SYSTEM CONFIGURATION (MUST BE FIRST) ---
 st.set_page_config(page_title="Elite Quant Terminal", layout="wide")
@@ -252,7 +253,12 @@ for i, (name, ticker) in enumerate(indices.items()):
 st.divider()
 
 # --- 6. TABS ---
-tab1, tab2, tab3 = st.tabs(["🔍 Market Scanner", "💼 Active Portfolio", "📊 Performance Audit"])
+tab1, tab2, tab3, tab4 = st.tabs([
+    "📡 Market Scanner",
+    "💼 Active Portfolio",
+    "📊 Performance Audit",
+    "🩺 Real Portfolio Triage",
+])
 
 # --- TAB 1: SCANNER ---
 with tab1:
@@ -1057,3 +1063,7 @@ with tab3:
                 st.caption("If this chart slopes steadily upward from left to right, fresher breakouts (lower RSI / higher Freshness Score) are outperforming extended entries as expected.")
             else:
                 st.caption("Insufficient shadow data for calibration charting.")
+
+# --- TAB 4: REAL PORTFOLIO TRIAGE ---
+with tab4:
+    render_portfolio_triage_tab()
