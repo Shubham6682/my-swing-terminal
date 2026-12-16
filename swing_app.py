@@ -252,6 +252,60 @@ for i, (name, ticker) in enumerate(indices.items()):
     except: cols[i].write("-")
 st.divider()
 
+def enrich_active_portfolio_df(df_display, raw_portfolio):
+    """Adds Buy_Date, Buy_Time, Days_Held (T+8), Hard_SL (-3%), and Trail_Trigger (+5%) to Tab 2."""
+    if df_display is None or df_display.empty:
+        return df_display
+
+    df_out = df_display.copy()
+    if isinstance(raw_portfolio, dict):
+        raw_df = pd.DataFrame.from_dict(raw_portfolio, orient="index").reset_index(drop=True)
+    else:
+        raw_df = pd.DataFrame(raw_portfolio) if raw_portfolio else pd.DataFrame()
+
+    ist = pytz.timezone("Asia/Kolkata")
+    today_ist = datetime.datetime.now(ist).date()
+
+    date_candidates = ["Entry_Date", "Date", "Buy_Date", "EntryDate"]
+    time_candidates = ["Entry_Time", "Time", "Buy_Time", "EntryTime"]
+    price_candidates = ["Entry_Price", "Buy_Price", "Avg_Price", "Price", "Buy Price"]
+
+    def _pick_series(candidates):
+        col = next((c for c in candidates if c in df_out.columns), None)
+        if col:
+            return df_out[col]
+        if not raw_df.empty and len(raw_df) == len(df_out):
+            col = next((c for c in candidates if c in raw_df.columns), None)
+            if col:
+                return raw_df[col]
+        return None
+
+    date_s = _pick_series(date_candidates)
+    if date_s is not None:
+        parsed_dates = pd.to_datetime(date_s, errors="coerce").dt.date
+        df_out["Buy_Date"] = parsed_dates.apply(lambda d: str(d) if pd.notna(d) else "N/A").values
+        df_out["Days_Held"] = parsed_dates.apply(
+            lambda d: f"Day {(today_ist - d).days} / 8" if pd.notna(d) else "N/A"
+        ).values
+    else:
+        df_out["Buy_Date"] = "Not in Sheet"
+        df_out["Days_Held"] = "N/A"
+
+    time_s = _pick_series(time_candidates)
+    if time_s is not None:
+        df_out["Buy_Time"] = time_s.astype(str).values
+
+    price_s = _pick_series(price_candidates)
+    if price_s is not None:
+        entry_prices = pd.to_numeric(
+            price_s.astype(str).str.replace(r"[₹,\s]", "", regex=True),
+            errors="coerce",
+        )
+        df_out["Hard_SL (-3%)"] = (entry_prices * 0.97).round(2).values
+        df_out["Trail_Trigger (+5%)"] = (entry_prices * 1.05).round(2).values
+
+    return df_out
+
 # --- 6. TABS ---
 tab1, tab2, tab3, tab4 = st.tabs([
     "📡 Market Scanner",
@@ -693,12 +747,19 @@ with tab2:
                     trade_closed = True
 
             if not action_taken:
+                buy_date_str = str(trade.get('Date') or 'N/A').strip()
+                buy_time_str = str(trade.get('Time') or '').strip()
+                bought_caption = f"📅 {buy_date_str}" + (f" ({buy_time_str[:5]})" if buy_time_str else "")
+                trail_trigger = round(buy * 1.05, 2)
+
                 c1, c2, c3, c4, c5 = st.columns(5)
-                c1.write(f"**{trade['Symbol']}**")
-                c2.write(f"Entry: {buy:.2f}")
+                c1.markdown(f"**{trade['Symbol']}** • {qty} qty")
+                c1.caption(f"{bought_caption} | Day {days_held}/8")
+                c2.write(f"Entry: ₹{buy:.2f}")
+                c2.caption(f"Trail +5%: ₹{trail_trigger:.2f}")
                 if api_glitch: c3.metric("LTP", "API Syncing...", "Holding...")
-                else: c3.metric("LTP", f"{price:.2f}", f"{pnl_pct:.2f}%")
-                c4.metric("Stop Loss", f"{new_sl:.2f}", help="Auto-Managed")
+                else: c3.metric("LTP", f"₹{price:.2f}", f"{pnl_pct:+.2f}% (₹{pnl:+.0f})")
+                c4.metric("Stop Loss", f"₹{new_sl:.2f}", help="Auto-Managed (3-5-3)")
 
                 if c5.button(f"✅ CLOSE {msg}", key=f"close_{trade['Symbol']}", disabled=api_glitch):
                     closed_trade = trade.copy()
